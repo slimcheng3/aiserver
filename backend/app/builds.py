@@ -8,6 +8,7 @@ import re
 import threading
 import time
 import uuid
+from dataclasses import replace
 from pathlib import Path
 
 _LAYER_LINE = re.compile(r"^(#\d+)\s+(sha256:[0-9a-f]+)\b")
@@ -150,8 +151,172 @@ def _docker_build(job_id: str, args: list[str]) -> int:
     return code
 
 
+_MIRRORS = {
+    "docker.io": "docker.m.daocloud.io",
+    "index.docker.io": "docker.m.daocloud.io",
+    "registry-1.docker.io": "docker.m.daocloud.io",
+    "nvcr.io": "nvcr.m.daocloud.io",
+    "ghcr.io": "ghcr.m.daocloud.io",
+    "quay.io": "quay.m.daocloud.io",
+    "gcr.io": "gcr.m.daocloud.io",
+}
+_FROM = re.compile(r"(?i)^\s*FROM\s+(\S+)")
+_ARG = re.compile(r"(?i)^\s*ARG\s+([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+
+
+def _image_parts(image: str) -> tuple[str, str]:
+    if "@" in image:
+        name, digest = image.split("@", 1)
+        return name, "@" + digest
+    name, sep, tag = image.rpartition(":")
+    if not sep or "/" in tag:
+        return image, ""
+    return name, ":" + tag
+
+
+def mirror_ref(image: str) -> str:
+    """本机没有的公共镜像从镜像站拉。私有仓库和已经是镜像站的名字保持原样。"""
+    if image.startswith("local/"):
+        return image
+    name, suffix = _image_parts(image)
+    host, slash, remainder = name.partition("/")
+    if host.endswith(".m.daocloud.io"):
+        return image
+    if host in _MIRRORS:
+        mirrored = f"{_MIRRORS[host]}/{remainder}" if remainder else _MIRRORS[host]
+    elif "." in host or ":" in host or host == "localhost":
+        return image
+    else:
+        mirrored = "docker.m.daocloud.io/" + (name if slash else f"library/{name}")
+    return mirrored + suffix
+
+
+def dockerfile_bases(text: str, overrides: dict[str, str]) -> list[str]:
+    values = dict(overrides)
+    found: list[str] = []
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        arg = _ARG.match(line)
+        if arg and arg.group(1) not in values:
+            values[arg.group(1)] = arg.group(2).strip().strip("\"'")
+            continue
+        match = _FROM.match(line)
+        if not match:
+            continue
+        token = match.group(1)
+        if token.startswith("${") and token.endswith("}"):
+            token = values.get(token[2:-1], "")
+        elif token.startswith("$") and token[1:].isidentifier():
+            token = values.get(token[1:], "")
+        if token and token.lower() != "scratch" and token not in found:
+            found.append(token)
+    return found
+
+
+def _ensure_image(job_id: str, image: str) -> int:
+    if image.startswith("local/"):
+        if image_present(image):
+            _append(job_id, f"底包已在本机：{image}")
+        return 0
+    if image_present(image):
+        _append(job_id, f"底包已在本机：{image}")
+        return 0
+    mirror = mirror_ref(image)
+    if mirror == image:
+        _append(job_id, f"本机没有 {image}，正在拉取")
+        code = _docker_build(job_id, ["pull", image])
+    else:
+        _append(job_id, f"本机没有 {image}，从 {mirror} 拉取")
+        code = _docker_build(job_id, ["pull", mirror])
+        if code == 0:
+            tag_code, output = docker_cli.run(["tag", mirror, image])
+            if tag_code != 0:
+                _append(job_id, output or "标记底包失败")
+                return tag_code
+    if code != 0:
+        return code
+    if not image_present(image):
+        _append(job_id, f"底包 {image} 没有拉下来")
+        return 1
+    return 0
+
+
+def _ensure_bases(job_id: str, text: str, overrides: dict[str, str]) -> int:
+    for image in dockerfile_bases(text, overrides):
+        if _ensure_image(job_id, image) != 0:
+            return 1
+    return 0
+
+
+_TOOLKIT_PROBE = (
+    "if test -x /usr/local/Ascend/ascend-toolkit/latest/bin/bisheng; then "
+    "echo /usr/local/Ascend/ascend-toolkit/latest; "
+    "elif test -x /usr/local/Ascend/cann/bin/bisheng; then "
+    "echo /usr/local/Ascend/cann; else exit 1; fi"
+)
+
+
+def _toolkit_root(image: str) -> str:
+    code, output = docker_cli.run(
+        ["run", "--rm", "--entrypoint", "sh", image, "-c", _TOOLKIT_PROBE]
+    )
+    if code != 0:
+        return ""
+    line = output.strip().splitlines()
+    return line[-1].strip() if line else ""
+
+
+def _find_cann_image() -> tuple[str, str]:
+    code, output = docker_cli.run(["images", "--format", "{{.Repository}}:{{.Tag}}"])
+    if code != 0:
+        return "", ""
+    for image in output.splitlines():
+        image = image.strip()
+        if not image or image.endswith(":<none>") or image.startswith("local/"):
+            continue
+        toolkit = _toolkit_root(image)
+        if toolkit:
+            return image, toolkit
+    return "", ""
+
+
+def _select_npu_base(job_id: str, recipe):
+    if recipe.dockerfile.name != "Dockerfile.npu":
+        return recipe
+    chosen = os.environ.get("AISERVER_FLASHRT_NPU_BASE", "").strip()
+    if chosen in {"", "ubuntu:22.04"}:
+        chosen = str(recipe.arguments.get("BASE_IMAGE") or "")
+    if chosen in {"", "ubuntu:22.04"}:
+        chosen = ""
+    if chosen:
+        if _ensure_image(job_id, chosen) != 0:
+            return None
+        toolkit = _toolkit_root(chosen)
+        if not toolkit:
+            _append(job_id, f"{chosen} 里没有 CANN 的 bisheng。昇腾内核需要带 CANN 的底包。")
+            return None
+    else:
+        chosen, toolkit = _find_cann_image()
+        if not chosen:
+            _append(
+                job_id,
+                "昇腾内核要在带 CANN 的底包里编译，本机没有这种镜像。把带 bisheng 的镜像准备到本机，或设置 AISERVER_FLASHRT_NPU_BASE。",
+            )
+            return None
+    _append(job_id, f"使用带 CANN 的底包：{chosen}")
+    arguments = dict(recipe.arguments)
+    arguments["BASE_IMAGE"] = chosen
+    arguments["ASCEND_TOOLKIT_HOME"] = toolkit
+    return replace(recipe, arguments=arguments)
+
+
 def _run_build(job_id: str, recipe) -> int:
     if _prepare_sources(job_id, recipe) != 0:
+        return 1
+    recipe = _select_npu_base(job_id, recipe)
+    if recipe is None:
+        return 1
+    if _ensure_bases(job_id, recipe.dockerfile.read_text(encoding="utf-8"), dict(recipe.arguments)) != 0:
         return 1
     for key, value in recipe.arguments.items():
         _append(job_id, f"构建参数 {key}={value}")
@@ -174,18 +339,26 @@ def execute(job_id: str) -> None:
             parent = user_base_image(user_dir)
             if not image_present(parent):
                 base = recipes().get(parent)
-                if base is None:
+                if base is not None:
+                    _append(job_id, f"本机还没有基础镜像 {parent}，先构建它")
+                    code = _run_build(job_id, base)
+                    if code != 0:
+                        _append(job_id, "基础镜像构建失败", "failed")
+                        return
+                elif parent.startswith("local/"):
                     _append(
                         job_id,
                         f"本机还没有基础镜像 {parent}。它不在交付台的构建列表里，请先把镜像准备到本机。",
                         "failed",
                     )
                     return
-                _append(job_id, f"本机还没有基础镜像 {parent}，先构建它")
-                code = _run_build(job_id, base)
-                if code != 0:
-                    _append(job_id, "基础镜像构建失败", "failed")
+                elif _ensure_image(job_id, parent) != 0:
+                    _append(job_id, "构建失败", "failed")
                     return
+            dockerfile = (user_dir / "Dockerfile").read_text(encoding="utf-8")
+            if _ensure_bases(job_id, dockerfile, {}) != 0:
+                _append(job_id, "构建失败", "failed")
+                return
             code = _docker_build(
                 job_id,
                 ["build", "--progress", "plain", "-f", str(user_dir / "Dockerfile"), "-t", image, str(user_dir)],
@@ -231,8 +404,7 @@ def _execute_pull(job_id: str, on_ready) -> None:
         return
     image = job["image"]
     try:
-        code = _docker_build(job_id, ["pull", image])
-        if code != 0:
+        if _ensure_image(job_id, image) != 0:
             _append(job_id, "拉取失败", "failed")
             return
         if not image_present(image):

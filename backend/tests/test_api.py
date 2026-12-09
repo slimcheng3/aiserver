@@ -17,6 +17,17 @@ def client_with(tmp_path: Path, monkeypatch) -> TestClient:
     return TestClient(app)
 
 
+def remember_tag(args: list[str], present: set[str]) -> tuple[int, str] | None:
+    if args and args[0] == "pull":
+        return 0, "pulled"
+    if args and args[0] == "tag" and len(args) >= 3:
+        present.add(args[2])
+        return 0, ""
+    if args[:2] == ["image", "inspect"]:
+        return (0, "ok") if args[-1] in present else (1, "absent")
+    return None
+
+
 def patch_docker(monkeypatch, run_fn) -> None:
     monkeypatch.setattr("app.docker_cli.run", run_fn)
 
@@ -51,6 +62,9 @@ def test_catalog_has_four_models(tmp_path: Path, monkeypatch) -> None:
     assert models["qwen"]["engine"]["command"][:2] == ["--model", "/weights/checkpoint"]
     assert "--gpu-memory-utilization" in models["qwen"]["engine"]["command"]
     assert models["sam3"]["engine"]["models"] == ["sam3"]
+    assert models["sam3"]["engine"]["hardware"] == "nvidia"
+    assert models["sam3"]["engines"][0]["image"] == "local/sam3-ascend-engine:latest"
+    assert models["sam3"]["engines"][0]["hardware"] == "ascend"
     assert models["sam3"]["engine"]["weightQuants"] == ["fp16", "bf16", "int8"]
     assert "awq" in models["qwen"]["engine"]["weightQuants"]
     assert models["genpose2"]["artifacts"][1]["quantized"] is False
@@ -525,13 +539,18 @@ def test_sam3_build_uses_code_in_the_repo(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("AISERVER_BUILD_SYNC", "1")
     client = client_with(tmp_path, monkeypatch)
     builds: list[list[str]] = []
+    pulls: list[str] = []
+    present: set[str] = set()
 
     def git_run(args, cwd=None):
         raise AssertionError(args)
 
     def docker_run(args, cwd=None):
-        if args[:2] == ["image", "inspect"]:
-            return 1, "absent"
+        if args and args[0] == "pull":
+            pulls.append(args[-1])
+        mirrored = remember_tag(args, present)
+        if mirrored is not None:
+            return mirrored
         if args and args[0] == "build":
             builds.append(list(args))
             return 0, "built"
@@ -542,6 +561,7 @@ def test_sam3_build_uses_code_in_the_repo(tmp_path: Path, monkeypatch) -> None:
     job = client.post("/api/builds", json={"image": "local/sam3-engine:latest"})
     assert job.status_code == 200
     assert job.json()["status"] == "ready"
+    assert pulls == ["docker.m.daocloud.io/nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04"]
     assert builds
     assert not any(arg.startswith("sam3=") for arg in builds[0])
     assert (repo_root() / "engines" / "sam3" / "upstream" / "sam3" / "model_builder.py").is_file()
@@ -553,13 +573,15 @@ def test_genpose2_build_uses_code_in_the_repo(tmp_path: Path, monkeypatch) -> No
     monkeypatch.setenv("AISERVER_BUILD_SYNC", "1")
     client = client_with(tmp_path, monkeypatch)
     builds: list[list[str]] = []
+    present: set[str] = set()
 
     def git_run(args, cwd=None):
         raise AssertionError(args)
 
     def docker_run(args, cwd=None):
-        if args[:2] == ["image", "inspect"]:
-            return 1, "absent"
+        mirrored = remember_tag(args, present)
+        if mirrored is not None:
+            return mirrored
         if args and args[0] == "build":
             builds.append(list(args))
             return 0, "built"
@@ -583,15 +605,18 @@ def test_flashrt_build_uses_code_in_the_repo(tmp_path: Path, monkeypatch) -> Non
 
     monkeypatch.setenv("AISERVER_BUILD_SYNC", "1")
     monkeypatch.setenv("AISERVER_FLASHRT_GPU_ARCH", "89")
+    monkeypatch.setattr("app.images._has_npu", lambda: False)
     client = client_with(tmp_path, monkeypatch)
     builds: list[list[str]] = []
+    present: set[str] = set()
 
     def git_run(args, cwd=None):
         raise AssertionError(args)
 
     def docker_run(args, cwd=None):
-        if args[:2] == ["image", "inspect"]:
-            return 1, "absent"
+        mirrored = remember_tag(args, present)
+        if mirrored is not None:
+            return mirrored
         if args and args[0] == "build":
             builds.append(list(args))
             return 0, "built"
@@ -609,6 +634,93 @@ def test_flashrt_build_uses_code_in_the_repo(tmp_path: Path, monkeypatch) -> Non
     assert any("构建参数 GPU_ARCH=89" in line for line in job.json()["logs"])
 
 
+def test_old_docker_inlines_the_common_context(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("AISERVER_BUILD_SYNC", "1")
+    monkeypatch.setenv("AISERVER_FLASHRT_GPU_ARCH", "89")
+    monkeypatch.setattr("app.images._has_npu", lambda: False)
+    monkeypatch.setattr("app.images.supports_named_context", lambda: False)
+    client = client_with(tmp_path, monkeypatch)
+    builds: list[list[str]] = []
+    present: set[str] = set()
+
+    def docker_run(args, cwd=None):
+        mirrored = remember_tag(args, present)
+        if mirrored is not None:
+            return mirrored
+        if args and args[0] == "build":
+            builds.append(list(args))
+            return 0, "built"
+        raise AssertionError(args)
+
+    patch_docker(monkeypatch, docker_run)
+    job = client.post("/api/builds", json={"image": "local/flashrt-engine:latest"})
+    assert job.status_code == 200
+    assert job.json()["status"] == "ready"
+    assert builds
+    assert "--build-context" not in builds[0]
+    dockerfile = Path(builds[0][builds[0].index("-f") + 1])
+    text = dockerfile.read_text(encoding="utf-8")
+    assert "COPY --from=common" not in text
+    assert "COPY common/runtime_loader.py /opt/engine/runtime_loader.py" in text
+    assert (dockerfile.parent / "common" / "runtime_loader.py").is_file()
+
+
+def test_npu_build_uses_the_open_cann_image(tmp_path: Path, monkeypatch) -> None:
+    cann = "ascendai/cann:9.1.0-310p-ubuntu22.04-py3.12-devel"
+    mirror = "docker.m.daocloud.io/ascendai/cann:9.1.0-310p-ubuntu22.04-py3.12-devel"
+    monkeypatch.setattr("app.images.ascend_chip", lambda: "310p")
+    monkeypatch.setenv("AISERVER_BUILD_SYNC", "1")
+    monkeypatch.delenv("AISERVER_FLASHRT_GPU_ARCH", raising=False)
+    monkeypatch.delenv("AISERVER_FLASHRT_NPU_BASE", raising=False)
+    monkeypatch.setattr("app.images._has_npu", lambda: True)
+    monkeypatch.setattr("app.images._nvidia_arch", lambda: "")
+    monkeypatch.setattr("app.images.supports_named_context", lambda: True)
+    client = client_with(tmp_path, monkeypatch)
+    builds: list[list[str]] = []
+    present: set[str] = set()
+    pulls: list[str] = []
+
+    def docker_run(args, cwd=None):
+        if args and args[0] == "pull":
+            pulls.append(args[1])
+        mirrored = remember_tag(args, present)
+        if mirrored is not None:
+            return mirrored
+        if args[:1] == ["run"]:
+            if cann in args:
+                return 0, "/usr/local/Ascend/ascend-toolkit/latest"
+            return 1, "missing"
+        if args and args[0] == "build":
+            builds.append(list(args))
+            return 0, "built"
+        raise AssertionError(args)
+
+    patch_docker(monkeypatch, docker_run)
+    job = client.post("/api/builds", json={"image": "local/sam3-ascend-engine:latest"})
+    assert job.status_code == 200
+    assert job.json()["status"] == "ready"
+    assert pulls == [mirror]
+    assert builds
+    assert f"BASE_IMAGE={cann}" in builds[0]
+    assert "ASCEND_TOOLKIT_HOME=/usr/local/Ascend/ascend-toolkit/latest" in builds[0]
+    assert any(f"使用带 CANN 的底包：{cann}" in line for line in job.json()["logs"])
+
+    def no_pull(args, cwd=None):
+        if args and args[0] == "pull":
+            return 1, "unauthorized"
+        if args[:2] == ["image", "inspect"]:
+            return 1, "absent"
+        if args and args[0] == "build":
+            raise AssertionError(args)
+        raise AssertionError(args)
+
+    patch_docker(monkeypatch, no_pull)
+    missed = client.post("/api/builds", json={"image": "local/flashrt-engine:latest", "force": True})
+    assert missed.status_code == 200
+    assert missed.json()["status"] == "failed"
+    assert any("unauthorized" in line for line in missed.json()["logs"])
+
+
 def test_user_runtime_build_builds_base_image_first(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("AISERVER_BUILD_SYNC", "1")
     client = client_with(tmp_path, monkeypatch)
@@ -619,11 +731,13 @@ def test_user_runtime_build_builds_base_image_first(tmp_path: Path, monkeypatch)
     )
     image = created.json()["image"]
     calls: list[list[str]] = []
+    present: set[str] = set()
 
     def run(args, cwd=None):
         calls.append(list(args))
-        if args[:2] == ["image", "inspect"]:
-            return 1, "absent"
+        mirrored = remember_tag(args, present)
+        if mirrored is not None:
+            return mirrored
         if args and args[0] == "build":
             return 0, "built"
         return 0, ""
@@ -637,6 +751,70 @@ def test_user_runtime_build_builds_base_image_first(tmp_path: Path, monkeypatch)
     assert len(builds) == 2
     assert "local/base-cuda128-torch:latest" in builds[0]
     assert image in builds[1]
+
+
+def test_user_runtime_picks_the_base_for_this_machine(tmp_path: Path, monkeypatch) -> None:
+    cann = "ascendai/cann:9.1.0-310p-ubuntu22.04-py3.12-devel"
+    monkeypatch.setattr("app.images.ascend_chip", lambda: "310p")
+    client = client_with(tmp_path, monkeypatch)
+    listed = {item["image"]: item for item in client.get("/api/runtimes").json()}
+    assert listed[cann]["kind"] == "base"
+    assert listed[cann]["hardware"] == "ascend"
+    kept = client.delete("/api/bases", params={"image": cann})
+    assert kept.status_code == 400
+
+    monkeypatch.setattr("app.runtimes.machine_hardware", lambda: "ascend")
+    created = client.post(
+        "/api/runtimes",
+        data={"name": "昇腾检测", "models": "yolo11", "weightQuants": "fp16"},
+        files={"serve": ("serve.py", _SERVE, "text/x-python")},
+    )
+    assert created.status_code == 200
+    assert created.json()["baseImage"] == cann
+    assert created.json()["hardware"] == "ascend"
+    dockerfile = (tmp_path / "runtimes" / created.json()["id"] / "Dockerfile").read_text(encoding="utf-8")
+    assert dockerfile.startswith(f"# syntax=docker/dockerfile:1\nFROM {cann}\n")
+
+    monkeypatch.setattr("app.runtimes.machine_hardware", lambda: "nvidia")
+    nvidia = client.post(
+        "/api/runtimes",
+        data={"name": "英伟达检测", "models": "yolo11", "weightQuants": "fp16"},
+        files={"serve": ("serve.py", _SERVE, "text/x-python")},
+    )
+    assert nvidia.status_code == 200
+    assert nvidia.json()["baseImage"] == "local/base-cuda128-torch:latest"
+    assert nvidia.json()["hardware"] == "nvidia"
+
+
+def test_ascend_chip_is_read_from_npu_smi() -> None:
+    from app.images import parse_ascend_chip
+
+    table_310p = (
+        "+----------------------------------------------+\n"
+        "| npu-smi 23.0.1.260825   Version: 26.0.t1     |\n"
+        "| NPU     Name                  | Health       |\n"
+        "| Chip    Device                | Bus-Id       |\n"
+        "| 0       310P1                 | OK           |\n"
+        "| 0       0                     | NA           |\n"
+    )
+    table_910 = table_310p.replace("310P1                 ", "910B4                 ")
+    assert parse_ascend_chip(table_310p) == "310p"
+    assert parse_ascend_chip(table_910) == "910"
+    assert parse_ascend_chip("dcmi module initialize failed. ret is -8005") == ""
+
+
+def test_npu_base_image_follows_the_chip(monkeypatch) -> None:
+    from app.images import NPU_CANN_IMAGES, npu_base_image
+
+    monkeypatch.delenv("AISERVER_FLASHRT_NPU_BASE", raising=False)
+    monkeypatch.setattr("app.images.ascend_chip", lambda: "910")
+    assert npu_base_image() == NPU_CANN_IMAGES["910"]
+    monkeypatch.setattr("app.images.ascend_chip", lambda: "310p")
+    assert npu_base_image() == NPU_CANN_IMAGES["310p"]
+    monkeypatch.setattr("app.images.ascend_chip", lambda: "")
+    assert npu_base_image() == NPU_CANN_IMAGES["310p"]
+    monkeypatch.setenv("AISERVER_FLASHRT_NPU_BASE", "example.com/cann:custom")
+    assert npu_base_image() == "example.com/cann:custom"
 
 
 def test_registered_base_can_parent_a_runtime(tmp_path: Path, monkeypatch) -> None:
@@ -698,10 +876,10 @@ def test_register_base_pulls_a_missing_image(tmp_path: Path, monkeypatch) -> Non
     def run(args, cwd=None):
         if args[:1] == ["pull"]:
             pulled.append(args[-1])
-            present.add(args[-1])
             return 0, "Downloaded newer image"
-        if args[:2] == ["image", "inspect"]:
-            return (0, "ok") if args[-1] in present else (1, "absent")
+        mirrored = remember_tag(args, present)
+        if mirrored is not None:
+            return mirrored
         return 1, "no"
 
     patch_docker(monkeypatch, run)
@@ -712,7 +890,7 @@ def test_register_base_pulls_a_missing_image(tmp_path: Path, monkeypatch) -> Non
     )
     assert created.status_code == 200
     body = created.json()
-    assert pulled == ["nvcr.io/nvidia/pytorch:24.08-py3"]
+    assert pulled == ["nvcr.m.daocloud.io/nvidia/pytorch:24.08-py3"]
     assert body["base"]["image"] == "nvcr.io/nvidia/pytorch:24.08-py3"
     assert body["base"]["kind"] == "base"
     assert any("拉取完成" in line for line in body["job"]["logs"])
@@ -1197,6 +1375,7 @@ def test_runtime_hardware_follows_the_accelerator(tmp_path: Path, monkeypatch) -
     client = client_with(tmp_path, monkeypatch)
     listed = {item["image"]: item["hardware"] for item in client.get("/api/runtimes").json()}
     assert listed["local/sam3-engine:latest"] == "nvidia"
+    assert listed["local/sam3-ascend-engine:latest"] == "ascend"
     assert listed["local/vllm-engine:latest"] == "nvidia"
     assert listed["local/base-cuda128-torch:latest"] == "nvidia"
     assert listed["local/flashrt-engine:latest"] == "nvidia"
@@ -1205,6 +1384,7 @@ def test_runtime_hardware_follows_the_accelerator(tmp_path: Path, monkeypatch) -
     listed = {item["image"]: item["hardware"] for item in client.get("/api/runtimes").json()}
     assert listed["local/flashrt-engine:latest"] == "ascend"
     assert listed["local/sam3-engine:latest"] == "nvidia"
+    assert listed["local/sam3-ascend-engine:latest"] == "ascend"
     assert listed["local/base-cuda128-torch:latest"] == "nvidia"
 
 

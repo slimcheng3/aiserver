@@ -1,0 +1,24 @@
+# syntax=docker/dockerfile:1
+# SAM 3 昇腾运行时。底包是昇腾开源的 CANN 9.1.0 310P 开发镜像。
+# 用 AISERVER_FLASHRT_NPU_BASE 可以换成别的。权重不进镜像。
+
+ARG BASE_IMAGE=ascendai/cann:9.1.0-310p-ubuntu22.04-py3.12-devel
+FROM ${BASE_IMAGE}
+
+ARG ASCEND_TOOLKIT_HOME=/usr/local/Ascend/ascend-toolkit/latest
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    WEIGHTS_PATH=/weights/checkpoint \
+    PORT=8080 \
+    ASCEND_TOOLKIT_HOME=${ASCEND_TOOLKIT_HOME} \
+    ASCEND_HOME_PATH=${ASCEND_TOOLKIT_HOME}
+
+COPY upstream /opt/sam3
+RUN python3 -m pip install --no-cache-dir --break-system-packages /opt/sam3 "numpy>=1.26,<2"
+
+WORKDIR /opt/engine
+COPY --from=common runtime_loader.py /opt/engine/runtime_loader.py
+COPY serve.py /opt/engine/serve.py
+
+EXPOSE 8080
+CMD ["python3", "serve.py"]

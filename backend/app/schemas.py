@@ -92,6 +92,7 @@ class ModelDef(BaseModel):
     summary: str
     interfaces: InterfaceSpec
     engine: EngineSpec
+    engines: list[EngineSpec] = Field(default_factory=list)
     resources: ResourceSpec
     env: dict[str, str] = Field(default_factory=dict)
     artifacts: list[ArtifactSpec]

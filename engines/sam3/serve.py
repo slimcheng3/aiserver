@@ -32,7 +32,7 @@ def load(weights_path: str):
         blob = torch.load(weights_path, map_location="cpu", weights_only=True)
         return _load_int8(blob)
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = _accelerator()
     model = build_sam3_image_model(
         checkpoint_path=weights_path,
         load_from_HF=False,
@@ -43,6 +43,17 @@ def load(weights_path: str):
     elif dtype_name == "bf16":
         _cast_keeping_complex(model, torch.bfloat16)
     return Sam3Processor(model, device=device)
+
+
+def _accelerator() -> str:
+    import torch
+
+    npu = getattr(torch, "npu", None)
+    if npu is not None and npu.is_available():
+        return "npu"
+    if torch.cuda.is_available():
+        return "cuda"
+    return "cpu"
 
 
 def _cast_keeping_complex(model, dtype):
@@ -99,7 +110,7 @@ def _load_int8(blob: dict):
                 out = out + self.bias.to(dtype=out.dtype)
             return out.reshape(*shape[:-1], out.shape[-1])
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = _accelerator()
     model = build_sam3_image_model(checkpoint_path=None, load_from_HF=False, device="cpu")
     replaced = _install_int8(model, state, scales, _Int8Linear)
     if replaced == 0:
@@ -108,6 +119,8 @@ def _load_int8(blob: dict):
     _cast_keeping_complex(model, torch.float16)
     if device == "cuda":
         model = model.cuda()
+    elif device == "npu":
+        model = model.npu()
     _index_int8(model)
     _patch_int8_ops()
     model.eval()

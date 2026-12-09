@@ -362,7 +362,7 @@ export function NewPackagePage({ initialModel }: { initialModel: string | null }
               <NumberField label="CPU" value={engine.cpu} onChange={(value) => setEngine({ ...engine, cpu: value })} />
               <NumberField label="内存 GiB" value={engine.memoryGi} onChange={(value) => setEngine({ ...engine, memoryGi: value })} />
             </div>
-            <p className="hint">会写入模型包。加速卡数量表示要几张卡（英伟达、昇腾等）。当前本机部署在数量大于 0 时仍加 --gpus all。卡上内存是声明，不会自动变成 --gpu-memory-utilization。</p>
+            <p className="hint">会写入模型包。加速卡数量表示要几张卡。卡上内存是声明，不会自动变成显存占用参数。</p>
             <div className="field" style={{ marginTop: 12 }}>
               <span>环境变量</span>
               <div className="env-rows">

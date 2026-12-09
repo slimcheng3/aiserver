@@ -32,26 +32,36 @@ def load_models() -> list[ModelDef]:
             raise ValueError(f"{model.id} 没有权重角色")
         if len(roles) != len(set(roles)):
             raise ValueError(f"{model.id} 的权重角色重复")
-        if not model.engine.models:
-            raise ValueError(f"{model.id} 的运行时没有声明支持的模型")
-        if len(model.engine.models) != len(set(model.engine.models)):
-            raise ValueError(f"{model.id} 的运行时把同一个模型声明了两次")
-        if not model.engine.weightQuants:
-            raise ValueError(f"{model.id} 的运行时没有声明支持的权重类型")
-        if len(model.engine.weightQuants) != len(set(model.engine.weightQuants)):
-            raise ValueError(f"{model.id} 的运行时把同一个权重类型声明了两次")
+        _check_engine(model.id, model.engine)
+        for extra in model.engines:
+            _check_engine(model.id, extra)
+        images = [model.engine.image, *[extra.image for extra in model.engines]]
+        if len(images) != len(set(images)):
+            raise ValueError(f"{model.id} 的运行时镜像重复")
         models.append(model)
     ids = [model.id for model in models]
     if len(ids) != len(set(ids)):
         raise ValueError("模型 id 重复")
     known = set(ids)
     for model in models:
-        if model.id not in model.engine.models:
-            raise ValueError(f"{model.id} 的运行时没有把自己列入支持的模型")
-        unknown = [item for item in model.engine.models if item not in known]
-        if unknown:
-            raise ValueError(f"{model.id} 的运行时声明了未知模型：{', '.join(unknown)}")
+        for engine in [model.engine, *model.engines]:
+            if model.id not in engine.models:
+                raise ValueError(f"{model.id} 的运行时没有把自己列入支持的模型")
+            unknown = [item for item in engine.models if item not in known]
+            if unknown:
+                raise ValueError(f"{model.id} 的运行时声明了未知模型：{', '.join(unknown)}")
     return models
+
+
+def _check_engine(model_id: str, engine) -> None:
+    if not engine.models:
+        raise ValueError(f"{model_id} 的运行时没有声明支持的模型")
+    if len(engine.models) != len(set(engine.models)):
+        raise ValueError(f"{model_id} 的运行时把同一个模型声明了两次")
+    if not engine.weightQuants:
+        raise ValueError(f"{model_id} 的运行时没有声明支持的权重类型")
+    if len(engine.weightQuants) != len(set(engine.weightQuants)):
+        raise ValueError(f"{model_id} 的运行时把同一个权重类型声明了两次")
 
 
 def all_models() -> list[ModelDef]:

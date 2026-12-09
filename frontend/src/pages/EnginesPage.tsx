@@ -7,10 +7,11 @@ const QUANTS: QuantType[] = ["fp16", "bf16", "int8", "awq", "gptq", "fp8"];
 
 const NOTE: Record<string, string> = {
   "local/sam3-engine:latest": "推理代码在 engines/sam3/upstream，服务入口在 engines/sam3。权重不进镜像。",
+  "local/sam3-ascend-engine:latest": "同一份 SAM 3 服务代码。底包按本机昇腾芯片选：310P 用 310p 底包，910 用 910 底包。权重不进镜像。",
   "local/genpose2-engine:latest": "推理代码在 engines/genpose2/upstream。构建时编译 PointNet2，DINOv2 骨干打进镜像；Score/Energy/Scale 三个 pth 不进镜像。",
   "local/vllm-engine:latest": "官方 vllm-openai 镜像。OpenAI 兼容接口，端口 8000；权重是带配置和 tokenizer 的模型目录，不进镜像。",
   "local/flashrt-engine:latest": "推理代码在 engines/flashrt/upstream。构建时按本机 GPU/NPU 编译内核（4090=sm89，Orin=sm87，昇腾走 NPU 脚本）。权重不进镜像。",
-  "local/base-cuda128-torch:latest": "只有 CUDA 12.8、Python 和 PyTorch。新运行时从这张镜像长出来。",
+  "local/base-cuda128-torch:latest": "只有 CUDA 12.8、Python 和 PyTorch。英伟达机器上，新运行时默认从这张镜像长出来。",
 };
 
 export function EnginesPage() {
@@ -41,7 +42,7 @@ export function EnginesPage() {
     reload().catch((reason: Error) => setError(reason.message));
   }, []);
 
-  const visible = runtimes.filter((runtime) => matchesMachine(runtime, env?.device));
+  const visible = env ? runtimes.filter((runtime) => matchesMachine(runtime, env.device)) : [];
   const bases = visible.filter((runtime) => runtime.kind === "base");
 
   return (
@@ -49,7 +50,8 @@ export function EnginesPage() {
       <p className="page-kicker">同一台机体</p>
       <h1 className="page-title">运行时</h1>
       <p className="page-lead">
-        内置运行时由交付台提供镜像和服务代码。需要额外的 Python 包时，用基础镜像加上自己的 serve.py 和 requirements.txt 构建一份新运行时。登记基础镜像时，本机没有的会从仓库拉取。镜像已经在本机时，普通构建会跳过；服务代码改过之后，用重新构建再打一次。检测到英伟达就只列出英伟达运行时，检测到昇腾就只列出昇腾运行时。本机已经有的运行时可以下载成压缩包，里面是 runtime.tar 和 runtime.json。另一台机器解压后用 docker load -i runtime.tar 导入。权重不在这个包里。
+        内置运行时由交付台提供镜像和服务代码。需要额外的 Python 包时，用基础镜像加上自己的 serve.py 和 requirements.txt 构建一份新运行时。登记基础镜像时，本机没有的会从仓库拉取。镜像已经在本机时，普通构建会跳过；服务代码改过之后，用重新构建再打一次。{listingRule(env?.device)}
+        本机已经有的运行时可以下载成压缩包，里面是 runtime.tar 和 runtime.json。另一台机器解压后用 docker load -i runtime.tar 导入。权重不在这个包里。
       </p>
       {error && <p className="error">{error}</p>}
       {env && (
@@ -98,11 +100,13 @@ export function EnginesPage() {
         </div>
         {env && visible.every((runtime) => runtime.kind !== "user") && <p className="empty">还没有这一侧的自定义运行时。</p>}
         <NewBaseForm
+          device={env?.device}
           pulling={jobs.find((job) => job.action === "pull" && (job.status === "running" || job.status === "queued")) ?? null}
           onCreated={() => reload().catch((reason: Error) => setError(reason.message))}
         />
         <NewRuntimeForm
           bases={bases}
+          device={env?.device}
           onCreated={() => reload().catch((reason: Error) => setError(reason.message))}
         />
       </section>
@@ -128,7 +132,7 @@ function RuntimeCard({
   const [rebuilding, setRebuilding] = useState(false);
   const [cardError, setCardError] = useState("");
   const kindLabel = runtime.kind === "base" ? "基础镜像" : runtime.kind === "user" ? "自定义" : "内置";
-  const registeredBase = runtime.kind === "base" && !runtime.codeRef;
+  const registeredBase = runtime.kind === "base" && runtime.id.startsWith("base_");
   const buildHref = `#/build?image=${encodeURIComponent(runtime.image)}`;
 
   async function rebuild() {
@@ -155,7 +159,7 @@ function RuntimeCard({
   }
 
   const hint =
-    NOTE[runtime.image] ??
+    runtimeNote(runtime, env?.device) ??
     (runtime.kind === "base"
       ? runtime.note || "登记的基础镜像。登记时如果本机没有，会从仓库拉取。交付台不会替它构建。"
       : runtime.baseImage
@@ -231,12 +235,51 @@ function matchesMachine(runtime: RuntimeInfo, device: EnvironmentInfo["device"] 
   return true;
 }
 
+function listingRule(device: EnvironmentInfo["device"] | undefined): string {
+  if (device === "ascend") return "这台机器是昇腾，这里只列出昇腾运行时。";
+  if (device === "cuda") return "这台机器是英伟达，这里只列出英伟达运行时。";
+  if (device === "none") return "没有检测到加速卡，下面按目录列出运行时。";
+  return "";
+}
+
+function runtimeNote(runtime: RuntimeInfo, device: EnvironmentInfo["device"] | undefined): string | undefined {
+  if (runtime.image === "local/flashrt-engine:latest" && device === "ascend") {
+    return "推理代码在 engines/flashrt/upstream。构建时按本机昇腾型号编译内核。权重不进镜像。";
+  }
+  return NOTE[runtime.image];
+}
+
+function baseCopy(device: EnvironmentInfo["device"] | undefined): { hint: string; name: string; image: string; torch: string } {
+  if (device === "cuda") {
+    return {
+      hint: "镜像名要带标签。本机已经有的会直接登记；没有的会按这个名字从仓库拉取，例如 nvcr.io/nvidia/pytorch:24.08-py3。拉取可能较久，完成前请留在此页。",
+      name: "例如 CUDA 12.4",
+      image: "nvcr.io/nvidia/pytorch:24.08-py3",
+      torch: "不能在这里更换 PyTorch 或 CUDA。",
+    };
+  }
+  return {
+    hint: "镜像名要带标签。本机已经有的会直接登记；没有的会按这个名字从仓库拉取。拉取可能较久，完成前请留在此页。",
+    name: "例如基础镜像",
+    image: "带标签的镜像名",
+    torch: "不能在这里更换基础镜像里的 PyTorch。",
+  };
+}
+
 function toneFor(runtime: RuntimeInfo, models: ModelDef[]): string {
   const model = models.find((item) => runtime.models.includes(item.id));
   return model?.tone ?? "ink";
 }
 
-function NewBaseForm({ pulling, onCreated }: { pulling: import("../types").BuildJob | null; onCreated: () => void }) {
+function NewBaseForm({
+  device,
+  pulling,
+  onCreated,
+}: {
+  device: EnvironmentInfo["device"] | undefined;
+  pulling: import("../types").BuildJob | null;
+  onCreated: () => void;
+}) {
   const [name, setName] = useState("");
   const [image, setImage] = useState("");
   const [note, setNote] = useState("");
@@ -307,13 +350,13 @@ function NewBaseForm({ pulling, onCreated }: { pulling: import("../types").Build
   return (
     <section className="section">
       <h2 className="section-title">登记基础镜像</h2>
-      <p className="hint">镜像名要带标签。本机已经有的会直接登记；没有的会按这个名字从仓库拉取，例如 nvcr.io/nvidia/pytorch:24.08-py3。拉取可能较久，完成前请留在此页。</p>
+      <p className="hint">{baseCopy(device).hint}</p>
       {error && <p className="error">{error}</p>}
       {notice && <p className="ok">{notice}</p>}
       <div className="form-grid">
         <div className="field">
           <label htmlFor="base-name">名称</label>
-          <input id="base-name" className="input" value={name} onChange={(event) => setName(event.target.value)} placeholder="例如 CUDA 12.4" />
+          <input id="base-name" className="input" value={name} onChange={(event) => setName(event.target.value)} placeholder={baseCopy(device).name} />
         </div>
         <div className="field">
           <label htmlFor="base-image">镜像名</label>
@@ -322,7 +365,7 @@ function NewBaseForm({ pulling, onCreated }: { pulling: import("../types").Build
             className="input"
             value={image}
             onChange={(event) => setImage(event.target.value)}
-            placeholder="nvcr.io/nvidia/pytorch:24.08-py3"
+            placeholder={baseCopy(device).image}
             spellCheck={false}
           />
         </div>
@@ -340,7 +383,15 @@ function NewBaseForm({ pulling, onCreated }: { pulling: import("../types").Build
   );
 }
 
-function NewRuntimeForm({ bases, onCreated }: { bases: RuntimeInfo[]; onCreated: () => void }) {
+function NewRuntimeForm({
+  bases,
+  device,
+  onCreated,
+}: {
+  bases: RuntimeInfo[];
+  device: EnvironmentInfo["device"] | undefined;
+  onCreated: () => void;
+}) {
   const [name, setName] = useState("");
   const [baseImage, setBaseImage] = useState("");
   const [modelsText, setModelsText] = useState("");
@@ -404,7 +455,7 @@ function NewRuntimeForm({ bases, onCreated }: { bases: RuntimeInfo[]; onCreated:
     <section className="section">
       <h2 className="section-title">从基础镜像新建</h2>
       <p className="hint">
-        serve.py 需要实现 load、infer 和 main，并按基础镜像的 HTTP、8080、/health 对外服务。不确定怎么写时，先下载参考样例，再改里面的 load 和 infer。requirements.txt 里的包要钉死版本。不能在这里更换 PyTorch 或 CUDA。权重不要打进镜像。
+        serve.py 需要实现 load、infer 和 main，并按基础镜像的 HTTP、8080、/health 对外服务。不确定怎么写时，先下载参考样例，再改里面的 load 和 infer。requirements.txt 里的包要钉死版本。{baseCopy(device).torch}没改选择时，英伟达用 CUDA 12.8 基础镜像，昇腾用 CANN 基础镜像。权重不要打进镜像。
       </p>
       {error && <p className="error">{error}</p>}
       {notice && <p className="ok">{notice}</p>}

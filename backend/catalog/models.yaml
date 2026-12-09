@@ -24,6 +24,17 @@ models:
       models: [sam3]
       weightQuants: [fp16, bf16, int8]
       hardware: nvidia
+    engines:
+      - image: local/sam3-ascend-engine:latest
+        codeRef: engines/sam3
+        command: ["python3", "serve.py"]
+        port: 8080
+        weightsPath: /weights/checkpoint
+        healthPath: /health
+        protocol: http
+        models: [sam3]
+        weightQuants: [fp16, bf16, int8]
+        hardware: ascend
     resources:
       accelerators: 1
       acceleratorMemoryGi: 24

@@ -3,3 +3,5 @@
 !serve.py
 !upstream
 !upstream/**
+!common
+!common/**

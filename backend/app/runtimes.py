@@ -108,6 +108,23 @@ def machine_hardware() -> str:
     return "ascend" if backend == "npu" else "nvidia"
 
 
+def _npu_image() -> str:
+    from app.images import npu_base_image
+
+    return npu_base_image()
+
+
+def default_base_image() -> str:
+    """没指定父镜像时，按本机加速卡选内置基础镜像。"""
+    if machine_hardware() == "ascend":
+        return _npu_image()
+    return BASE_IMAGE
+
+
+def _builtin_images() -> set[str]:
+    return {BASE_IMAGE, _npu_image()}
+
+
 def _resolve_hardware(value: str) -> str:
     if value == "auto":
         return machine_hardware()
@@ -123,8 +140,8 @@ def _stamp_hardware(record: dict) -> dict:
     return stamped
 
 
-def _builtin(model) -> dict:
-    engine = model.engine
+def _builtin(model, engine=None) -> dict:
+    engine = engine or model.engine
     return {
         "id": engine.image,
         "name": engine.image,
@@ -161,7 +178,29 @@ def _builtin_base() -> dict:
         "models": [],
         "weightQuants": [],
         "baseImage": "",
-        "note": "只有 CUDA 12.8、Python 和 PyTorch。交付台可以构建这张镜像。",
+        "note": "只有 CUDA 12.8、Python 和 PyTorch。英伟达机器上，新运行时默认从这张镜像长出来。交付台可以构建这张镜像。",
+        "createdAt": "",
+    }
+
+
+def _builtin_npu_base() -> dict:
+    image = _npu_image()
+    return {
+        "id": image,
+        "name": image,
+        "image": image,
+        "kind": "base",
+        "hardware": "ascend",
+        "codeRef": "",
+        "command": ["python", "serve.py"],
+        "port": 8080,
+        "weightsPath": "/weights/checkpoint",
+        "healthPath": "/health",
+        "protocol": "http",
+        "models": [],
+        "weightQuants": [],
+        "baseImage": "",
+        "note": "昇腾 CANN 和 Python。昇腾机器上，新运行时默认从这张镜像长出来。本机没有时，构建会拉取。",
         "createdAt": "",
     }
 
@@ -172,6 +211,9 @@ def _bases_root() -> Path:
 
 def _base_records() -> list[dict]:
     records = [_builtin_base()]
+    npu = _builtin_npu_base()
+    if npu["image"] != BASE_IMAGE:
+        records.append(npu)
     root = _bases_root()
     if root.exists():
         for folder in sorted(root.iterdir()):
@@ -270,7 +312,7 @@ def _save_base(name: str, image: str, note: str) -> dict:
 
 def delete_base(image: str) -> None:
     image = image.strip()
-    if image == BASE_IMAGE:
+    if image in _builtin_images():
         raise HTTPException(status_code=400, detail="交付台自带的基础镜像不能删除")
     folder = None
     root = _bases_root()
@@ -298,18 +340,19 @@ def list_runtimes() -> list[dict]:
     grouped: dict[str, dict] = {}
     order: list[str] = []
     for model in load_models():
-        image = model.engine.image
-        current = grouped.get(image)
-        if current is None:
-            grouped[image] = _builtin(model)
-            order.append(image)
-            continue
-        for model_id in model.engine.models:
-            if model_id not in current["models"]:
-                current["models"].append(model_id)
-        for quant in model.engine.weightQuants:
-            if quant not in current["weightQuants"]:
-                current["weightQuants"].append(quant)
+        for engine in [model.engine, *model.engines]:
+            image = engine.image
+            current = grouped.get(image)
+            if current is None:
+                grouped[image] = _builtin(model, engine)
+                order.append(image)
+                continue
+            for model_id in engine.models:
+                if model_id not in current["models"]:
+                    current["models"].append(model_id)
+            for quant in engine.weightQuants:
+                if quant not in current["weightQuants"]:
+                    current["weightQuants"].append(quant)
     users: list[dict] = []
     root = data_root() / "runtimes"
     if root.exists():
@@ -373,7 +416,7 @@ def create_user_runtime(
         raise HTTPException(status_code=400, detail="同一个权重精度不用选两次")
     check_serve(serve_source)
     pinned = check_requirements(requirements)
-    parent = (base_image or BASE_IMAGE).strip()
+    parent = (base_image or default_base_image()).strip()
     parents = {item["image"]: item for item in _base_records()}
     if parent not in parents:
         raise HTTPException(status_code=400, detail="请选择一张基础镜像")
@@ -426,7 +469,7 @@ def user_base_image(folder: Path) -> str:
             parent = ""
         if parent:
             return parent
-    return BASE_IMAGE
+    return default_base_image()
 
 
 def runtime_document(image: str) -> dict:

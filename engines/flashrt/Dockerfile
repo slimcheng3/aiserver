@@ -70,7 +70,7 @@ print('flash_rt', flash_rt.__version__, 'sm'+os.environ.get('GPU_ARCH',''))"
 COPY paligemma_tokenizer.model /root/.cache/flash_rt/paligemma_tokenizer.model
 
 WORKDIR /opt/engine
-COPY --from=common runtime_loader.py /opt/engine/runtime_loader.py
+COPY common/runtime_loader.py /opt/engine/runtime_loader.py
 COPY serve.py /opt/engine/serve.py
 
 EXPOSE 8000

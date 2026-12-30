@@ -24,6 +24,7 @@
 // a zero value column into the output. The row max and the row sum are taken
 // over the live ranges only, so the live probabilities are the correct ones.
 #include "kernel_operator.h"
+#include "bf16_compat.h"
 using namespace AscendC;
 
 namespace flashrt_attn {
@@ -47,13 +48,13 @@ __global__ __aicore__ void decode_attn_kernel(GM_ADDR q, GM_ADDR k, GM_ADDR vnz,
     const int srow = blk * MBLK;
     const int tiles = kvp / NT;
 
-    GlobalTensor<bfloat16_t> qg, kg, vg, pg, og;
+    GlobalTensor<flashrt_bf16> qg, kg, vg, pg, og;
     GlobalTensor<float> sg, cg;
-    qg.SetGlobalBuffer((__gm__ bfloat16_t*)q);
-    kg.SetGlobalBuffer((__gm__ bfloat16_t*)k);
-    vg.SetGlobalBuffer((__gm__ bfloat16_t*)vnz);
-    pg.SetGlobalBuffer((__gm__ bfloat16_t*)probs);
-    og.SetGlobalBuffer((__gm__ bfloat16_t*)out);
+    qg.SetGlobalBuffer((__gm__ flashrt_bf16*)q);
+    kg.SetGlobalBuffer((__gm__ flashrt_bf16*)k);
+    vg.SetGlobalBuffer((__gm__ flashrt_bf16*)vnz);
+    pg.SetGlobalBuffer((__gm__ flashrt_bf16*)probs);
+    og.SetGlobalBuffer((__gm__ flashrt_bf16*)out);
     sg.SetGlobalBuffer((__gm__ float*)scores);
     cg.SetGlobalBuffer((__gm__ float*)ctx);
 
@@ -74,29 +75,29 @@ __global__ __aicore__ void decode_attn_kernel(GM_ADDR q, GM_ADDR k, GM_ADDR vnz,
         pipe.InitBuffer(coq, 1, MBLK * HD * 4);
 
         // Q is (MBLK, HD) row major and stays in L0A for the whole score pass.
-        auto q1 = qa1.AllocTensor<bfloat16_t>();
+        auto q1 = qa1.AllocTensor<flashrt_bf16>();
         DataCopy(q1, qg[srow * HD], Nd2NzParams{1, (uint16_t)MBLK, (uint16_t)HD, 0,
                                                 (uint16_t)HD, (uint16_t)MBLK, 1, 0});
         qa1.EnQue(q1);
-        q1 = qa1.DeQue<bfloat16_t>();
-        auto q2 = qa2.AllocTensor<bfloat16_t>();
+        q1 = qa1.DeQue<flashrt_bf16>();
+        auto q2 = qa2.AllocTensor<flashrt_bf16>();
         LoadData(q2, q1, LoadData2DParams{0, (uint8_t)(HD / 16), 1, 0, 0, false, 0});
         qa2.EnQue(q2);
-        q2 = qa2.DeQue<bfloat16_t>();
+        q2 = qa2.DeQue<flashrt_bf16>();
         qa1.FreeTensor(q1);
 
         for (int t = 0; t < tiles; ++t) {
-            auto b1 = b1q.AllocTensor<bfloat16_t>();
+            auto b1 = b1q.AllocTensor<flashrt_bf16>();
             DataCopy(b1, kg[(uint32_t)t * NT * HD],
                      Nd2NzParams{1, (uint16_t)NT, (uint16_t)HD, 0, (uint16_t)HD,
                                  (uint16_t)NT, 1, 0});
             b1q.EnQue(b1);
-            b1 = b1q.DeQue<bfloat16_t>();
-            auto b2 = b2q.AllocTensor<bfloat16_t>();
+            b1 = b1q.DeQue<flashrt_bf16>();
+            auto b2 = b2q.AllocTensor<flashrt_bf16>();
             LoadData(b2, b1, LoadData2DParams{0, (uint8_t)((NT / 16) * (HD / 16)), 1, 0,
                                               0, false, 0});
             b2q.EnQue(b2);
-            b2 = b2q.DeQue<bfloat16_t>();
+            b2 = b2q.DeQue<flashrt_bf16>();
             b1q.FreeTensor(b1);
             auto co = coq.AllocTensor<float>();
             MmadParams mp;
@@ -125,34 +126,34 @@ __global__ __aicore__ void decode_attn_kernel(GM_ADDR q, GM_ADDR k, GM_ADDR vnz,
         qa2.FreeTensor(q2);
         SetFlag<HardEvent::FIX_S>(EVENT_ID0);
         WaitFlag<HardEvent::FIX_S>(EVENT_ID0);
-        NotifyEvent<PIPE_FIX>(4);
+        NotifyEvent<FLASHRT_NPU_AIC_NOTIFY_PIPE>(4);
 
         WaitEvent(5);
         auto oc = coq.AllocTensor<float>();
         for (int t = 0; t < tiles; ++t) {
-            auto p1 = pa1.AllocTensor<bfloat16_t>();
+            auto p1 = pa1.AllocTensor<flashrt_bf16>();
             DataCopy(p1, pg[(uint32_t)srow * kvp + t * NT],
                      Nd2NzParams{1, (uint16_t)MBLK, (uint16_t)NT, 0, (uint16_t)kvp,
                                  (uint16_t)MBLK, 1, 0});
             pa1.EnQue(p1);
-            p1 = pa1.DeQue<bfloat16_t>();
-            auto p2 = pa2.AllocTensor<bfloat16_t>();
+            p1 = pa1.DeQue<flashrt_bf16>();
+            auto p2 = pa2.AllocTensor<flashrt_bf16>();
             LoadData(p2, p1, LoadData2DParams{0, (uint8_t)(NT / 16), 1, 0, 0, false, 0});
             pa2.EnQue(p2);
-            p2 = pa2.DeQue<bfloat16_t>();
+            p2 = pa2.DeQue<flashrt_bf16>();
             pa1.FreeTensor(p1);
             // The cache already holds the NZ transpose of V, and NT is four
             // whole 16-column blocks, so this tile is exactly the bytes the
             // B operand wants, in order, with nothing to convert.
-            auto b1 = b1q.AllocTensor<bfloat16_t>();
+            auto b1 = b1q.AllocTensor<flashrt_bf16>();
             DataCopy(b1, vg[(uint32_t)t * NT * HD], NT * HD);
             b1q.EnQue(b1);
-            b1 = b1q.DeQue<bfloat16_t>();
-            auto b2 = b2q.AllocTensor<bfloat16_t>();
+            b1 = b1q.DeQue<flashrt_bf16>();
+            auto b2 = b2q.AllocTensor<flashrt_bf16>();
             LoadData(b2, b1, LoadData2DParams{0, (uint8_t)((HD / 16) * (NT / 16)), 1, 0,
                                               0, false, 0});
             b2q.EnQue(b2);
-            b2 = b2q.DeQue<bfloat16_t>();
+            b2 = b2q.DeQue<flashrt_bf16>();
             b1q.FreeTensor(b1);
             MmadParams mp;
             mp.m = (uint16_t)MBLK;
@@ -176,7 +177,7 @@ __global__ __aicore__ void decode_attn_kernel(GM_ADDR q, GM_ADDR k, GM_ADDR vnz,
         coq.FreeTensor(oc);
         SetFlag<HardEvent::FIX_S>(EVENT_ID1);
         WaitFlag<HardEvent::FIX_S>(EVENT_ID1);
-        NotifyEvent<PIPE_FIX>(6);
+        NotifyEvent<FLASHRT_NPU_AIC_NOTIFY_PIPE>(6);
         WaitEvent(7);
     }
 
@@ -228,12 +229,12 @@ __global__ __aicore__ void decode_attn_kernel(GM_ADDR q, GM_ADDR k, GM_ADDR vnz,
             const float rowsum = red.GetValue(16) + red.GetValue(24);
             Muls(in, in, 1.0f / rowsum, kvp);
             PipeBarrier<PIPE_V>();
-            auto p = outq.AllocTensor<bfloat16_t>();
+            auto p = outq.AllocTensor<flashrt_bf16>();
             Cast(p, in, RoundMode::CAST_RINT, kvp);
             PipeBarrier<PIPE_V>();
             outq.EnQue(p);
             inq.FreeTensor(in);
-            p = outq.DeQue<bfloat16_t>();
+            p = outq.DeQue<flashrt_bf16>();
             DataCopy(pg[(uint32_t)(srow + r) * kvp], p, kvp);
             outq.FreeTensor(p);
         }
@@ -245,12 +246,12 @@ __global__ __aicore__ void decode_attn_kernel(GM_ADDR q, GM_ADDR k, GM_ADDR vnz,
         DataCopy(in, cg[(uint32_t)srow * HD + sub * n], n);
         inq.EnQue(in);
         in = inq.DeQue<float>();
-        auto o = outq.AllocTensor<bfloat16_t>();
+        auto o = outq.AllocTensor<flashrt_bf16>();
         Cast(o, in, RoundMode::CAST_RINT, n);
         PipeBarrier<PIPE_V>();
         outq.EnQue(o);
         inq.FreeTensor(in);
-        o = outq.DeQue<bfloat16_t>();
+        o = outq.DeQue<flashrt_bf16>();
         DataCopy(og[(uint32_t)srow * HD + sub * n], o, n);
         outq.FreeTensor(o);
         NotifyEvent<PIPE_MTE3>(7);

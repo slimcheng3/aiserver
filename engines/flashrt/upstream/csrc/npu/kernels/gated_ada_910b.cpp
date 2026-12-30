@@ -1,4 +1,6 @@
+#include "soc_config.h"
 #include "kernel_operator.h"
+#include "bf16_compat.h"
 using namespace AscendC;
 __global__ __aicore__ void gated_ada_kernel(GM_ADDR residual,GM_ADDR branch,
     GM_ADDR gate,GM_ADDR gamma,GM_ADDR shift,GM_ADDR norm,GM_ADDR updated,
@@ -13,21 +15,21 @@ __global__ __aicore__ void gated_ada_kernel(GM_ADDR residual,GM_ADDR branch,
     pipe.InitBuffer(nq,1,2*D);pipe.InitBuffer(uq,1,4*D);
     pipe.InitBuffer(xbuf,4*D);pipe.InitBuffer(tbuf,4*D);pipe.InitBuffer(gbuf,4*D);
     pipe.InitBuffer(bbuf,2*D);pipe.InitBuffer(rbuf,256);pipe.InitBuffer(workbuf,4*D);
-    GlobalTensor<float> rg,sg,ug;GlobalTensor<bfloat16_t> bg,gg,cg,ng;
+    GlobalTensor<float> rg,sg,ug;GlobalTensor<flashrt_bf16> bg,gg,cg,ng;
     rg.SetGlobalBuffer((__gm__ float*)residual);sg.SetGlobalBuffer((__gm__ float*)shift);
-    ug.SetGlobalBuffer((__gm__ float*)updated);cg.SetGlobalBuffer((__gm__ bfloat16_t*)gamma);
-    ng.SetGlobalBuffer((__gm__ bfloat16_t*)norm);
-    if(has_branch){bg.SetGlobalBuffer((__gm__ bfloat16_t*)branch);gg.SetGlobalBuffer((__gm__ bfloat16_t*)gate);}
+    ug.SetGlobalBuffer((__gm__ float*)updated);cg.SetGlobalBuffer((__gm__ flashrt_bf16*)gamma);
+    ng.SetGlobalBuffer((__gm__ flashrt_bf16*)norm);
+    if(has_branch){bg.SetGlobalBuffer((__gm__ flashrt_bf16*)branch);gg.SetGlobalBuffer((__gm__ flashrt_bf16*)gate);}
     for(int row=GetBlockIdx();row<rows;row+=GetBlockNum()) {
-        auto r=rq.AllocTensor<float>();auto c=cq.AllocTensor<bfloat16_t>();auto s=sq.AllocTensor<float>();
+        auto r=rq.AllocTensor<float>();auto c=cq.AllocTensor<flashrt_bf16>();auto s=sq.AllocTensor<float>();
         DataCopy(r,rg[row*D],D);DataCopy(c,cg,D);DataCopy(s,sg,D);
-        rq.EnQue(r);cq.EnQue(c);sq.EnQue(s);r=rq.DeQue<float>();c=cq.DeQue<bfloat16_t>();s=sq.DeQue<float>();
-        auto x=xbuf.Get<float>();auto tmp=tbuf.Get<float>();auto gf=gbuf.Get<float>();auto bf=bbuf.Get<bfloat16_t>();
-        auto u=uq.AllocTensor<float>();auto n=nq.AllocTensor<bfloat16_t>();
+        rq.EnQue(r);cq.EnQue(c);sq.EnQue(s);r=rq.DeQue<float>();c=cq.DeQue<flashrt_bf16>();s=sq.DeQue<float>();
+        auto x=xbuf.Get<float>();auto tmp=tbuf.Get<float>();auto gf=gbuf.Get<float>();auto bf=bbuf.Get<flashrt_bf16>();
+        auto u=uq.AllocTensor<float>();auto n=nq.AllocTensor<flashrt_bf16>();
         if(has_branch) {
-            auto b=bq.AllocTensor<bfloat16_t>();auto g=gq.AllocTensor<bfloat16_t>();
+            auto b=bq.AllocTensor<flashrt_bf16>();auto g=gq.AllocTensor<flashrt_bf16>();
             DataCopy(b,bg[row*D],D);DataCopy(g,gg,D);bq.EnQue(b);gq.EnQue(g);
-            b=bq.DeQue<bfloat16_t>();g=gq.DeQue<bfloat16_t>();
+            b=bq.DeQue<flashrt_bf16>();g=gq.DeQue<flashrt_bf16>();
             Cast(x,b,RoundMode::CAST_NONE,D);Cast(gf,g,RoundMode::CAST_NONE,D);PipeBarrier<PIPE_V>();
             Mul(tmp,x,gf,D);PipeBarrier<PIPE_V>();Cast(bf,tmp,RoundMode::CAST_RINT,D);PipeBarrier<PIPE_V>();
             Cast(tmp,bf,RoundMode::CAST_NONE,D);PipeBarrier<PIPE_V>();Add(u,r,tmp,D);PipeBarrier<PIPE_V>();
@@ -46,7 +48,7 @@ __global__ __aicore__ void gated_ada_kernel(GM_ADDR residual,GM_ADDR branch,
         Cast(tmp,bf,RoundMode::CAST_NONE,D);PipeBarrier<PIPE_V>();Add(tmp,tmp,s,D);PipeBarrier<PIPE_V>();
         Cast(n,tmp,RoundMode::CAST_RINT,D);
         nq.EnQue(n);uq.EnQue(u);rq.FreeTensor(r);cq.FreeTensor(c);sq.FreeTensor(s);
-        n=nq.DeQue<bfloat16_t>();u=uq.DeQue<float>();DataCopy(ng[row*D],n,D);
+        n=nq.DeQue<flashrt_bf16>();u=uq.DeQue<float>();DataCopy(ng[row*D],n,D);
         if(has_branch)DataCopy(ug[row*D],u,D);
         nq.FreeTensor(n);uq.FreeTensor(u);
     }
@@ -55,6 +57,6 @@ extern "C" int flashrt_npu_gated_ada(void* stream,void* residual,void* branch,vo
     void* gamma,void* shift,void* norm,void* updated,int rows,int has_branch) {
     if(!residual||!gamma||!shift||!norm||!updated||rows<=0||rows>2147483647/1024||
        (has_branch && (!branch||!gate)))return 1;
-    gated_ada_kernel<<<rows<40?rows:40,nullptr,stream>>>((uint8_t*)residual,(uint8_t*)branch,
+    gated_ada_kernel<<<rows<FLASHRT_NPU_VEC_BLOCKS?rows:FLASHRT_NPU_VEC_BLOCKS,nullptr,stream>>>((uint8_t*)residual,(uint8_t*)branch,
         (uint8_t*)gate,(uint8_t*)gamma,(uint8_t*)shift,(uint8_t*)norm,(uint8_t*)updated,rows,has_branch);return 0;
 }

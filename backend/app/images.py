@@ -24,13 +24,26 @@ class ImageRecipe:
     arguments: dict[str, str] = field(default_factory=dict)
 
 
+def detect_flashrt_soc() -> str:
+    """本机 FlashRT NPU 编译目标：Ascend310P1 或 Ascend910B4。"""
+    forced = os.environ.get("ASCEND_SOC_VERSION", "").strip()
+    if forced:
+        return forced
+    chip = ascend_chip()
+    if chip == "310p":
+        return "Ascend310P1"
+    if chip == "910":
+        return "Ascend910B4"
+    return "Ascend910B4"
+
+
 def detect_flashrt_target() -> tuple[str, str]:
     """本机构建目标。默认构建架构 = 这台机器要跑的架构。可用环境变量覆盖。"""
     forced = os.environ.get("AISERVER_FLASHRT_GPU_ARCH", "").strip()
     nvidia = _nvidia_arch()
     npu = _has_npu()
     if npu and not nvidia:
-        return "npu", forced or os.environ.get("ASCEND_SOC_VERSION", "Ascend910B4")
+        return "npu", forced or detect_flashrt_soc()
     if forced:
         return "cuda", forced
     if nvidia:
@@ -68,6 +81,11 @@ def _nvidia_arch() -> str:
 
 
 def _has_npu() -> bool:
+    # 驱动半坏时 npu-smi 可能超时/失败，但仍有设备节点或板卡标识。
+    if Path("/dev/davinci0").exists() or Path("/dev/svm0").exists():
+        return True
+    if Path("/usr/local/Ascend/driver").is_dir() and _device_tree_chip() == "310p":
+        return True
     if shutil.which("npu-smi") is None:
         return False
     try:
@@ -77,7 +95,7 @@ def _has_npu() -> bool:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=8,
+            timeout=5,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -85,12 +103,25 @@ def _has_npu() -> bool:
     return completed.returncode == 0
 
 
-# 按芯片系列选 CANN 底包。910 的 tag 还没在仓库外验证，用前先确认它能拉到。
+# 按芯片 + 宿主机 nnrt 主线选 CANN 底包。本机 nnrt 8.3 时不要用容器 CANN 9.1（OPP E30006）。
+# 8.3 走 quay（国内拉 docker.io 常超时）；9.1 仍用 ascendai（本机已有镜像）。
 NPU_CANN_IMAGES = {
-    "310p": "ascendai/cann:9.1.0-310p-ubuntu22.04-py3.12-devel",
-    "910": "ascendai/cann:9.1.0-910b-ubuntu22.04-py3.12-devel",
+    "310p": {
+        "8.3": "quay.io/ascend/cann:8.3.rc2-310p-ubuntu22.04-py3.11",
+        "9.1": "ascendai/cann:9.1.0-310p-ubuntu22.04-py3.12-devel",
+    },
+    "910": {
+        "8.3": "quay.io/ascend/cann:8.3.rc2-910-ubuntu22.04-py3.11",
+        "9.1": "ascendai/cann:9.1.0-910b-ubuntu22.04-py3.12-devel",
+    },
+}
+# (torch, torch-npu) — 与 CANN 官方配套表对齐。
+NPU_TORCH_STACK = {
+    "8.3": ("2.8.0", "2.8.0"),
+    "9.1": ("2.12.0", "2.12.0.post2"),
 }
 _NPU_ROW = re.compile(r"^\|\s*\d+\s+(3\d{2}P\d*|910[A-Za-z]*\d*)\s*\|", re.MULTILINE)
+_NNRT_VERSION = re.compile(r"^Version\s*=\s*([0-9]+(?:\.[0-9]+)*)", re.MULTILINE)
 
 
 def parse_ascend_chip(text: str) -> str:
@@ -106,31 +137,79 @@ def parse_ascend_chip(text: str) -> str:
     return ""
 
 
-@lru_cache(maxsize=1)
-def ascend_chip() -> str:
-    if shutil.which("npu-smi") is None:
+def _device_tree_chip() -> str:
+    model = Path("/proc/device-tree/model")
+    if not model.is_file():
         return ""
     try:
-        completed = subprocess.run(
-            ["npu-smi", "info"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=8,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
+        text = model.read_text(encoding="utf-8", errors="ignore").lower()
+    except OSError:
         return ""
-    return parse_ascend_chip(completed.stdout or "")
+    if "ai station" in text or "310p" in text or "ascend310" in text:
+        return "310p"
+    return ""
+
+
+@lru_cache(maxsize=1)
+def ascend_chip() -> str:
+    if shutil.which("npu-smi") is not None:
+        try:
+            completed = subprocess.run(
+                ["npu-smi", "info"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                check=False,
+            )
+            chip = parse_ascend_chip(completed.stdout or "")
+            if chip:
+                return chip
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return _device_tree_chip()
+
+
+@lru_cache(maxsize=1)
+def host_nnrt_series() -> str:
+    """宿主机 nnrt 主线：8.3 / 9.1（默认）。可用 AISERVER_FLASHRT_NNRT_SERIES 覆盖。"""
+    forced = os.environ.get("AISERVER_FLASHRT_NNRT_SERIES", "").strip()
+    if forced in NPU_TORCH_STACK:
+        return forced
+    for path in (
+        Path("/usr/local/Ascend/nnrt/latest/runtime/version.info"),
+        Path("/usr/local/Ascend/nnrt/8.3.RC1/runtime/version.info"),
+    ):
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        match = _NNRT_VERSION.search(text)
+        if not match:
+            continue
+        version = match.group(1)
+        if version.startswith("8.3"):
+            return "8.3"
+        if version.startswith("8.5") or version.startswith("8.6") or version.startswith("9."):
+            return "9.1"
+    return "9.1"
+
+
+def npu_torch_stack() -> tuple[str, str]:
+    return NPU_TORCH_STACK[host_nnrt_series()]
 
 
 def npu_base_image() -> str:
     chosen = os.environ.get("AISERVER_FLASHRT_NPU_BASE", "").strip()
     if chosen:
         return chosen
-    # 认不出芯片时保留原来的 310P 底包，行为不变。
-    return NPU_CANN_IMAGES.get(ascend_chip(), NPU_CANN_IMAGES["310p"])
+    chip = ascend_chip() or "310p"
+    series = host_nnrt_series()
+    by_chip = NPU_CANN_IMAGES.get(chip) or NPU_CANN_IMAGES["310p"]
+    return by_chip.get(series) or by_chip["9.1"]
 
 
 def recipes() -> dict[str, ImageRecipe]:
@@ -140,8 +219,11 @@ def recipes() -> dict[str, ImageRecipe]:
     flashrt_file = "Dockerfile.npu" if backend == "npu" else "Dockerfile"
     flashrt_args = {"GPU_ARCH": arch}
     if backend == "npu":
+        torch_ver, torch_npu_ver = npu_torch_stack()
         flashrt_args["SOC_VERSION"] = arch
         flashrt_args["BASE_IMAGE"] = npu_base_image()
+        flashrt_args["TORCH_VERSION"] = torch_ver
+        flashrt_args["TORCH_NPU_VERSION"] = torch_npu_ver
 
     def recipe(
         image: str,

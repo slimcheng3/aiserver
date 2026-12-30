@@ -1,4 +1,6 @@
+#include "soc_config.h"
 #include "kernel_operator.h"
+#include "bf16_compat.h"
 #include "lib/quantization/ascend_quant.h"
 using namespace AscendC;
 __global__ __aicore__ void gelu_quant_kernel(GM_ADDR gate,GM_ADDR up,GM_ADDR inverse,GM_ADDR output,int rows,int columns) {
@@ -7,15 +9,15 @@ __global__ __aicore__ void gelu_quant_kernel(GM_ADDR gate,GM_ADDR up,GM_ADDR inv
  TBuf<QuePosition::VECCALC> xb,tb,bb,scratch;
  pipe.InitBuffer(gq,1,2*tile);pipe.InitBuffer(uq,1,2*tile);pipe.InitBuffer(oq,1,tile);
  pipe.InitBuffer(xb,4*tile);pipe.InitBuffer(tb,4*tile);pipe.InitBuffer(bb,2*tile);pipe.InitBuffer(scratch,8*tile);
- GlobalTensor<bfloat16_t> gg,ug;GlobalTensor<float> ig;GlobalTensor<int8_t> og;
- gg.SetGlobalBuffer((__gm__ bfloat16_t*)gate);ug.SetGlobalBuffer((__gm__ bfloat16_t*)up);
+ GlobalTensor<flashrt_bf16> gg,ug;GlobalTensor<float> ig;GlobalTensor<int8_t> og;
+ gg.SetGlobalBuffer((__gm__ flashrt_bf16*)gate);ug.SetGlobalBuffer((__gm__ flashrt_bf16*)up);
  ig.SetGlobalBuffer((__gm__ float*)inverse);og.SetGlobalBuffer((__gm__ int8_t*)output);
  for(int row=GetBlockIdx();row<rows;row+=GetBlockNum()) {
   const float scale=ig.GetValue(row);
   for(int col=0;col<columns;col+=tile) {
-   int n=columns-col<tile?columns-col:tile;auto g=gq.AllocTensor<bfloat16_t>();auto u=uq.AllocTensor<bfloat16_t>();
+   int n=columns-col<tile?columns-col:tile;auto g=gq.AllocTensor<flashrt_bf16>();auto u=uq.AllocTensor<flashrt_bf16>();
    DataCopy(g,gg[row*columns+col],n);DataCopy(u,ug[row*columns+col],n);gq.EnQue(g);uq.EnQue(u);
-   g=gq.DeQue<bfloat16_t>();u=uq.DeQue<bfloat16_t>();auto x=xb.Get<float>();auto t=tb.Get<float>();auto bf=bb.Get<bfloat16_t>();auto out=oq.AllocTensor<int8_t>();
+   g=gq.DeQue<flashrt_bf16>();u=uq.DeQue<flashrt_bf16>();auto x=xb.Get<float>();auto t=tb.Get<float>();auto bf=bb.Get<flashrt_bf16>();auto out=oq.AllocTensor<int8_t>();
    Cast(x,g,RoundMode::CAST_NONE,n);PipeBarrier<PIPE_V>();
    Mul(t,x,x,n);PipeBarrier<PIPE_V>();Muls(t,t,0.044715f,n);PipeBarrier<PIPE_V>();Adds(t,t,1.0f,n);PipeBarrier<PIPE_V>();
    Mul(t,t,x,n);PipeBarrier<PIPE_V>();Muls(t,t,-1.5957691216057308f,n);PipeBarrier<PIPE_V>();Exp(t,t,n);PipeBarrier<PIPE_V>();
@@ -29,5 +31,5 @@ __global__ __aicore__ void gelu_quant_kernel(GM_ADDR gate,GM_ADDR up,GM_ADDR inv
 }
 extern "C" int flashrt_npu_gelu_mul_quant(void* stream,void* gate,void* up,void* inverse,void* output,int rows,int columns) {
  if(!gate||!up||!inverse||!output||rows<=0||columns<=0||columns%32||rows>2147483647/columns)return 1;
- gelu_quant_kernel<<<rows<40?rows:40,nullptr,stream>>>((uint8_t*)gate,(uint8_t*)up,(uint8_t*)inverse,(uint8_t*)output,rows,columns);return 0;
+ gelu_quant_kernel<<<rows<FLASHRT_NPU_VEC_BLOCKS?rows:FLASHRT_NPU_VEC_BLOCKS,nullptr,stream>>>((uint8_t*)gate,(uint8_t*)up,(uint8_t*)inverse,(uint8_t*)output,rows,columns);return 0;
 }

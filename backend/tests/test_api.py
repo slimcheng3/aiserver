@@ -669,9 +669,11 @@ def test_npu_build_uses_the_open_cann_image(tmp_path: Path, monkeypatch) -> None
     cann = "ascendai/cann:9.1.0-310p-ubuntu22.04-py3.12-devel"
     mirror = "docker.m.daocloud.io/ascendai/cann:9.1.0-310p-ubuntu22.04-py3.12-devel"
     monkeypatch.setattr("app.images.ascend_chip", lambda: "310p")
+    monkeypatch.setattr("app.images.host_nnrt_series", lambda: "9.1")
     monkeypatch.setenv("AISERVER_BUILD_SYNC", "1")
     monkeypatch.delenv("AISERVER_FLASHRT_GPU_ARCH", raising=False)
     monkeypatch.delenv("AISERVER_FLASHRT_NPU_BASE", raising=False)
+    monkeypatch.delenv("AISERVER_FLASHRT_NNRT_SERIES", raising=False)
     monkeypatch.setattr("app.images._has_npu", lambda: True)
     monkeypatch.setattr("app.images._nvidia_arch", lambda: "")
     monkeypatch.setattr("app.images.supports_named_context", lambda: True)
@@ -756,6 +758,7 @@ def test_user_runtime_build_builds_base_image_first(tmp_path: Path, monkeypatch)
 def test_user_runtime_picks_the_base_for_this_machine(tmp_path: Path, monkeypatch) -> None:
     cann = "ascendai/cann:9.1.0-310p-ubuntu22.04-py3.12-devel"
     monkeypatch.setattr("app.images.ascend_chip", lambda: "310p")
+    monkeypatch.setattr("app.images.host_nnrt_series", lambda: "9.1")
     client = client_with(tmp_path, monkeypatch)
     listed = {item["image"]: item for item in client.get("/api/runtimes").json()}
     assert listed[cann]["kind"] == "base"
@@ -807,14 +810,43 @@ def test_npu_base_image_follows_the_chip(monkeypatch) -> None:
     from app.images import NPU_CANN_IMAGES, npu_base_image
 
     monkeypatch.delenv("AISERVER_FLASHRT_NPU_BASE", raising=False)
+    monkeypatch.delenv("AISERVER_FLASHRT_NNRT_SERIES", raising=False)
+    monkeypatch.setattr("app.images.host_nnrt_series", lambda: "9.1")
     monkeypatch.setattr("app.images.ascend_chip", lambda: "910")
-    assert npu_base_image() == NPU_CANN_IMAGES["910"]
+    assert npu_base_image() == NPU_CANN_IMAGES["910"]["9.1"]
     monkeypatch.setattr("app.images.ascend_chip", lambda: "310p")
-    assert npu_base_image() == NPU_CANN_IMAGES["310p"]
+    assert npu_base_image() == NPU_CANN_IMAGES["310p"]["9.1"]
     monkeypatch.setattr("app.images.ascend_chip", lambda: "")
-    assert npu_base_image() == NPU_CANN_IMAGES["310p"]
+    assert npu_base_image() == NPU_CANN_IMAGES["310p"]["9.1"]
+    monkeypatch.setattr("app.images.host_nnrt_series", lambda: "8.3")
+    assert npu_base_image() == NPU_CANN_IMAGES["310p"]["8.3"]
     monkeypatch.setenv("AISERVER_FLASHRT_NPU_BASE", "example.com/cann:custom")
     assert npu_base_image() == "example.com/cann:custom"
+
+
+def test_npu_torch_stack_follows_host_nnrt(monkeypatch) -> None:
+    from app.images import NPU_TORCH_STACK, npu_torch_stack
+
+    monkeypatch.delenv("AISERVER_FLASHRT_NNRT_SERIES", raising=False)
+    monkeypatch.setattr("app.images.host_nnrt_series", lambda: "8.3")
+    assert npu_torch_stack() == NPU_TORCH_STACK["8.3"]
+    monkeypatch.setattr("app.images.host_nnrt_series", lambda: "9.1")
+    assert npu_torch_stack() == NPU_TORCH_STACK["9.1"]
+
+
+def test_detect_flashrt_soc_follows_the_chip(monkeypatch) -> None:
+    from app.images import detect_flashrt_soc
+
+    monkeypatch.delenv("ASCEND_SOC_VERSION", raising=False)
+    monkeypatch.setattr("app.images.ascend_chip", lambda: "310p")
+    assert detect_flashrt_soc() == "Ascend310P1"
+    monkeypatch.setattr("app.images.ascend_chip", lambda: "910")
+    assert detect_flashrt_soc() == "Ascend910B4"
+    monkeypatch.setattr("app.images.ascend_chip", lambda: "")
+    assert detect_flashrt_soc() == "Ascend910B4"
+    monkeypatch.setenv("ASCEND_SOC_VERSION", "Ascend310P1")
+    monkeypatch.setattr("app.images.ascend_chip", lambda: "910")
+    assert detect_flashrt_soc() == "Ascend310P1"
 
 
 def test_registered_base_can_parent_a_runtime(tmp_path: Path, monkeypatch) -> None:
@@ -913,6 +945,64 @@ def test_register_base_reports_pull_denial(tmp_path: Path, monkeypatch) -> None:
     assert denied.status_code == 400
     assert "unauthorized" in denied.json()["detail"]
     assert all(item["image"] != "example.com/private:latest" for item in client.get("/api/runtimes").json())
+
+
+def test_deploy_on_ascend_mounts_davinci_not_gpus(tmp_path: Path, monkeypatch) -> None:
+    library = tmp_path / "library" / "local" / "ckpt"
+    library.mkdir(parents=True)
+    (library / "model.pt").write_bytes(b"weight")
+    client = client_with(tmp_path, monkeypatch)
+    calls: list[list[str]] = []
+    davinci = tmp_path / "davinci0"
+    davinci.write_text("", encoding="utf-8")
+    driver = tmp_path / "ascend-driver"
+    driver.mkdir()
+
+    def run(args, cwd=None):
+        calls.append(list(args))
+        if args[:2] == ["image", "inspect"]:
+            return 0, "ok"
+        if args[:2] == ["rm", "-f"]:
+            return 0, ""
+        if args[:2] == ["inspect", "-f"]:
+            return 0, "true"
+        if args and args[0] == "run":
+            return 0, "cid"
+        return 0, ""
+
+    monkeypatch.setattr("app.docker_cli.run", run)
+    monkeypatch.setattr("app.deploys.machine_hardware", lambda: "ascend")
+    monkeypatch.setattr("app.deploys._ASCEND_DEVICES", (str(davinci), str(tmp_path / "missing")))
+    monkeypatch.setattr("app.deploys._ASCEND_DRIVER", driver)
+    created = client.post(
+        "/api/packages",
+        json={
+            "modelId": "sam3",
+            "name": "昇腾包",
+            "version": "1",
+            "description": "",
+            "weights": [{"role": "checkpoint", "assetId": "local:ckpt", "quant": "fp16"}],
+            "engine": _engine(),
+        },
+    )
+    assert created.status_code == 200
+    started = client.post("/api/deploys", json={"packageId": created.json()["manifest"]["metadata"]["id"]})
+    assert started.status_code == 200
+    run_args = next(args for args in calls if args and args[0] == "run")
+    assert "--gpus" not in run_args
+    assert "ASCEND_VISIBLE_DEVICES=0" in run_args
+    assert "FLASHRT_HARDWARE=npu" in run_args
+    assert "FLASHRT_NPU_SKIP_SOC_CHECK=1" not in run_args
+    assert "--device" in run_args
+    assert str(davinci) in run_args
+    assert any(str(arg).endswith(":/usr/local/Ascend/driver:ro") for arg in run_args)
+
+
+def test_ascend_device_list_includes_310p_svm0() -> None:
+    from app.deploys import _ASCEND_DEVICES
+
+    assert "/dev/devmm_svm" in _ASCEND_DEVICES
+    assert "/dev/svm0" in _ASCEND_DEVICES
 
 
 def test_deploy_maps_host_port_and_rejects_s3_weights(tmp_path: Path, monkeypatch) -> None:

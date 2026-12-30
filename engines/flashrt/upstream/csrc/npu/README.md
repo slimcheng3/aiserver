@@ -3,6 +3,11 @@
 Build with `bash scripts/npu/build.sh` after activating CANN. This subtree
 has no CUDA, HIP, PyTorch C++ extension, or root CMake dependency.
 
+Set `ASCEND_SOC_VERSION` to `Ascend910B4` (default) or `Ascend310P1`. The
+script picks `--cce-aicore-arch` (`dav-c220` / `dav-m200`) and launch geometry
+(`FLASHRT_NPU_CUBE_CORES` / `FLASHRT_NPU_VEC_BLOCKS`) from that SoC. See
+`engines/flashrt/NPU_310P.md` for the aiserver dual-target notes.
+
 Which units enter the build is chosen per model, because a shared object that no
 selected model loads has no business being compiled:
 `FLASHRT_ENABLE_NPU_PI05` (default `ON`) covers everything below except the last

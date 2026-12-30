@@ -18,7 +18,9 @@
 //
 // `Transpose` accepts int16_t, uint16_t and half only. A transpose moves bits,
 // so bfloat16 rides through it reinterpreted as int16_t, bit for bit.
+#include "soc_config.h"
 #include "kernel_operator.h"
+#include "bf16_compat.h"
 using namespace AscendC;
 
 namespace flashrt_vt {
@@ -71,7 +73,7 @@ __global__ __aicore__ void vt_prefix_kernel(GM_ADDR src, GM_ADDR dst, int rows, 
 extern "C" int flashrt_npu_vt_prefix(void* stream, void* src, void* dst, int rows, int cb) {
     using namespace flashrt_vt;
     if (!stream || !src || !dst || rows <= 0 || rows > 65536 || cb < 0 || cb % PB) { return 1; }
-    vt_prefix_kernel<<<40, nullptr, stream>>>((uint8_t*)src, (uint8_t*)dst, rows, cb);
+    vt_prefix_kernel<<<FLASHRT_NPU_VEC_BLOCKS, nullptr, stream>>>((uint8_t*)src, (uint8_t*)dst, rows, cb);
     return 0;
 }
 
@@ -93,12 +95,12 @@ __global__ __aicore__ void decoder_rope_vt_kernel(GM_ADDR qkv, GM_ADDR cos, GM_A
     pipe.InitBuffer(xfbuf, 1024); pipe.InitBuffer(yfbuf, 1024); pipe.InitBuffer(tmpbuf, 1024);
     pipe.InitBuffer(tbuf, PB * PB * 2); pipe.InitBuffer(vbuf, PB * PB * 2);
     GlobalTensor<half> xg;
-    GlobalTensor<bfloat16_t> qg, kg;
+    GlobalTensor<flashrt_bf16> qg, kg;
     GlobalTensor<int16_t> vg;
     GlobalTensor<float> cg, sg;
     xg.SetGlobalBuffer((__gm__ half*)qkv);
-    qg.SetGlobalBuffer((__gm__ bfloat16_t*)query);
-    kg.SetGlobalBuffer((__gm__ bfloat16_t*)keys);
+    qg.SetGlobalBuffer((__gm__ flashrt_bf16*)query);
+    kg.SetGlobalBuffer((__gm__ flashrt_bf16*)keys);
     vg.SetGlobalBuffer((__gm__ int16_t*)vnz);
     cg.SetGlobalBuffer((__gm__ float*)cos); sg.SetGlobalBuffer((__gm__ float*)sin);
     const int nqk = rows * 9;
@@ -109,7 +111,7 @@ __global__ __aicore__ void decoder_rope_vt_kernel(GM_ADDR qkv, GM_ADDR cos, GM_A
             DataCopy(x, xg[row * 2560 + head * 256], 256);
             iq.EnQue(x);
             x = iq.DeQue<half>();
-            auto y = oq.AllocTensor<bfloat16_t>();
+            auto y = oq.AllocTensor<flashrt_bf16>();
             auto xf = xfbuf.Get<float>(); auto yf = yfbuf.Get<float>();
             auto tmp = tmpbuf.Get<float>();
             Cast(xf, x, RoundMode::CAST_NONE, 256); PipeBarrier<PIPE_V>();
@@ -124,7 +126,7 @@ __global__ __aicore__ void decoder_rope_vt_kernel(GM_ADDR qkv, GM_ADDR cos, GM_A
             Add(yf[128], yf[128], tmp, 128); PipeBarrier<PIPE_V>();
             Cast(y, yf, RoundMode::CAST_RINT, 256);
             cq.FreeTensor(c); sq.FreeTensor(s);
-            oq.EnQue(y); iq.FreeTensor(x); y = oq.DeQue<bfloat16_t>();
+            oq.EnQue(y); iq.FreeTensor(x); y = oq.DeQue<flashrt_bf16>();
             if (head < 8) { DataCopy(qg[row * 2048 + head * 256], y, 256); }
             else { DataCopy(kg[row * 256], y, 256); }
             oq.FreeTensor(y);
@@ -141,7 +143,7 @@ __global__ __aicore__ void decoder_rope_vt_kernel(GM_ADDR qkv, GM_ADDR cos, GM_A
             x = iq.DeQue<half>();
             if (rows < PB) { Duplicate<half>(x[rows * PB], (half)0, (PB - rows) * PB); }
             auto xf = xfbuf.Get<float>();
-            auto v = vbuf.Get<bfloat16_t>();
+            auto v = vbuf.Get<flashrt_bf16>();
             auto tile = tbuf.Get<int16_t>();
             PipeBarrier<PIPE_V>();
             Cast(xf, x, RoundMode::CAST_NONE, PB * PB); PipeBarrier<PIPE_V>();
@@ -161,7 +163,7 @@ extern "C" int flashrt_npu_decoder_rope_vt(void* stream, void* qkv, void* cos, v
     if (!stream || !qkv || !cos || !sin || !query || !keys || !vnz) { return 1; }
     if (pos_base < 0 || rows <= 0 || rows > PB) { return 2; }
     if (pos_base > 2147483647 / 256 - rows) { return 3; }
-    decoder_rope_vt_kernel<<<40, nullptr, stream>>>((uint8_t*)qkv, (uint8_t*)cos, (uint8_t*)sin,
+    decoder_rope_vt_kernel<<<FLASHRT_NPU_VEC_BLOCKS, nullptr, stream>>>((uint8_t*)qkv, (uint8_t*)cos, (uint8_t*)sin,
         (uint8_t*)query, (uint8_t*)keys, (uint8_t*)vnz, pos_base, rows);
     return 0;
 }

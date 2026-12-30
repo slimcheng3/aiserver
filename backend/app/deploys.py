@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import socket
+import subprocess
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -13,8 +16,23 @@ from fastapi import HTTPException
 from app.config import data_root, repo_root
 from app import docker_cli
 from app.packaging import get_package
+from app.runtimes import machine_hardware
 from app.storage import now_iso
 from app.usage import attach as attach_usage
+
+# 昇腾容器常用设备节点。不存在的会跳过，避免 docker run 直接失败。
+# 910 系列常见 /dev/devmm_svm；部分 310P 主机只暴露 /dev/svm0。
+_ASCEND_DEVICES = (
+    "/dev/davinci0",
+    "/dev/davinci_manager",
+    "/dev/devmm_svm",
+    "/dev/svm0",
+    "/dev/hisi_hdc",
+    "/dev/ascend_manager",
+)
+_ASCEND_DRIVER = Path("/usr/local/Ascend/driver")
+_ASCEND_ADDONS = Path("/usr/local/Ascend/add-ons")
+_ASCEND_NNRT = Path("/usr/local/Ascend/nnrt")
 
 
 def _dir() -> Path:
@@ -191,6 +209,80 @@ def _weight_dtype(path: Path) -> str | None:
     return None
 
 
+def _ascend_host_notes() -> list[str]:
+    """部署前快速检查昇腾宿主机是否可用，只写日志不硬拦（设备节点仍可能存在）。"""
+    notes: list[str] = []
+    if not Path("/dev/davinci0").exists():
+        notes.append("警告：本机没有 /dev/davinci0，昇腾容器很可能起不来")
+        return notes
+    if shutil.which("npu-smi") is None:
+        notes.append("警告：本机没有 npu-smi")
+        return notes
+    try:
+        completed = subprocess.run(
+            ["npu-smi", "info"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        notes.append(
+            "警告：npu-smi 无响应。若本机是 OPI AI Station（内核 5.10.0+），"
+            "请用板卡原厂 Ascend-hdk-310p 驱动包恢复，见 engines/flashrt/NPU_310P.md"
+        )
+        return notes
+    text = (completed.stdout or "") + (completed.stderr or "")
+    if completed.returncode != 0 or "dcmi module initialize failed" in text or "Failed to obtain" in text:
+        notes.append(
+            "警告：npu-smi 失败（常见 dcmi -8010）。不要用 apt 的通用 ascend310p-driver；"
+            "请按 engines/flashrt/scripts/recover_opi_ai_station_driver.sh 用原厂 .run 恢复"
+        )
+    return notes
+
+
+def _accelerator_args(count: int) -> list[str]:
+    """按本机加速卡挂载设备。昇腾没有 NVIDIA Container Toolkit，不能用 --gpus。"""
+    if count <= 0:
+        return []
+    if machine_hardware() != "ascend":
+        return ["--gpus", "all"]
+    args: list[str] = [
+        "-e",
+        "ASCEND_VISIBLE_DEVICES=0",
+        "-e",
+        "FLASHRT_HARDWARE=npu",
+    ]
+    # 310P has no native transposed decode-attention (no Fixpipe); use vendor IFA.
+    from app.images import ascend_chip
+
+    if ascend_chip() == "310p":
+        args.extend(["-e", "FLASHRT_NPU_TRANSPOSED_ATTENTION=0"])
+
+    for device in _ASCEND_DEVICES:
+        if Path(device).exists():
+            args.extend(["--device", device])
+    if _ASCEND_DRIVER.is_dir():
+        args.extend(["-v", f"{_ASCEND_DRIVER.resolve().as_posix()}:/usr/local/Ascend/driver:ro"])
+    if _ASCEND_ADDONS.is_dir():
+        args.extend(["-v", f"{_ASCEND_ADDONS.resolve().as_posix()}:/usr/local/Ascend/add-ons:ro"])
+    # 挂载宿主机 nnrt 作后备；AICPU 路径由 entrypoint 优先选容器 toolkit
+    # （与镜像 CANN 主线一致）。仅当显式需要 host OPP 时再设 ASCEND_AICPU_PATH。
+    if _ASCEND_NNRT.is_dir():
+        args.extend(["-v", f"{_ASCEND_NNRT.resolve().as_posix()}:/usr/local/Ascend/nnrt:ro"])
+    forced_aicpu = os.environ.get("AISERVER_ASCEND_AICPU_PATH", "").strip()
+    if forced_aicpu:
+        args.extend(["-e", f"ASCEND_AICPU_PATH={forced_aicpu}"])
+    if not any(arg == "--device" for arg in args):
+        raise HTTPException(
+            status_code=400,
+            detail="检测到昇腾，但本机没有 /dev/davinci* 设备节点，无法挂进容器",
+        )
+    return args
+
+
 def _run_args(
     record: dict,
     mounts: list[tuple[str, str]],
@@ -211,8 +303,7 @@ def _run_args(
     ]
     for key, value in (record.get("env") or {}).items():
         args.extend(["-e", f"{key}={value}"])
-    if int(record.get("accelerators") or record.get("gpu") or 0) > 0:
-        args.extend(["--gpus", "all"])
+    args.extend(_accelerator_args(int(record.get("accelerators") or record.get("gpu") or 0)))
     if "vllm" in str(record.get("image") or ""):
         args.extend(["--ipc", "host"])
     for host, container in mounts:
@@ -241,6 +332,9 @@ def deploy(package_id: str, host_port: int | None = None) -> dict:
         raise HTTPException(status_code=400, detail=f"镜像还没构建：{engine['image']}。{detail}")
     mounts, container_weights, pipeline = _mounts(weights, _container_weights(engine))
     host_port, port_note = _pick_host_port(host_port)
+    logs = [f"使用已有镜像 {engine['image']}，不再构建", port_note]
+    if machine_hardware() == "ascend":
+        logs.extend(_ascend_host_notes())
     record = {
         "packageId": package_id,
         "name": manifest["metadata"]["name"],
@@ -255,7 +349,7 @@ def deploy(package_id: str, host_port: int | None = None) -> dict:
         "container": _container(package_id),
         "pipeline": pipeline,
         "command": [],
-        "logs": [f"使用已有镜像 {engine['image']}，不再构建", port_note],
+        "logs": logs,
         "accelerators": _accelerator_count(engine),
         "env": dict(engine.get("env") or {}),
         "createdAt": now_iso(),

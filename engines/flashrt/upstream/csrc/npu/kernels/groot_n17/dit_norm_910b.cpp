@@ -26,6 +26,7 @@
 // written at a pitch, so it can end in a constant one and let *its* consumer
 // carry a bias as one more input channel for the same reason.
 #include "kernel_operator.h"
+#include "bf16_compat.h"
 using namespace AscendC;
 
 namespace flashrt_dit_norm {
@@ -66,14 +67,14 @@ __global__ __aicore__ void dit_add_layer_norm_kernel(GM_ADDR residual, GM_ADDR b
     pipe.InitBuffer(pbuf, MAX_NORM_COLS * 4);
     pipe.InitBuffer(hbuf, MAX_NORM_COLS * 2);
 
-    GlobalTensor<bfloat16_t> rg, bg, gg, cg, ng, tg, pg;
-    if (branchBias) { pg.SetGlobalBuffer((__gm__ bfloat16_t*)branchBias); }
-    rg.SetGlobalBuffer((__gm__ bfloat16_t*)residual);
-    bg.SetGlobalBuffer((__gm__ bfloat16_t*)branch);
-    gg.SetGlobalBuffer((__gm__ bfloat16_t*)gamma);
-    cg.SetGlobalBuffer((__gm__ bfloat16_t*)beta);
-    ng.SetGlobalBuffer((__gm__ bfloat16_t*)norm);
-    tg.SetGlobalBuffer((__gm__ bfloat16_t*)total);
+    GlobalTensor<flashrt_bf16> rg, bg, gg, cg, ng, tg, pg;
+    if (branchBias) { pg.SetGlobalBuffer((__gm__ flashrt_bf16*)branchBias); }
+    rg.SetGlobalBuffer((__gm__ flashrt_bf16*)residual);
+    bg.SetGlobalBuffer((__gm__ flashrt_bf16*)branch);
+    gg.SetGlobalBuffer((__gm__ flashrt_bf16*)gamma);
+    cg.SetGlobalBuffer((__gm__ flashrt_bf16*)beta);
+    ng.SetGlobalBuffer((__gm__ flashrt_bf16*)norm);
+    tg.SetGlobalBuffer((__gm__ flashrt_bf16*)total);
 
     auto x = xbuf.Get<float>();
     auto sq = sbuf.Get<float>();
@@ -92,36 +93,36 @@ __global__ __aicore__ void dit_add_layer_norm_kernel(GM_ADDR residual, GM_ADDR b
     const float inverse = 1.0f / (float)cols;
     const int repeats = cols / 64;
     const int first = GetBlockIdx();
-    auto gl = gq.AllocTensor<bfloat16_t>();
+    auto gl = gq.AllocTensor<flashrt_bf16>();
     DataCopy(gl, gg, cols);
     gq.EnQue(gl);
-    auto cl = cq.AllocTensor<bfloat16_t>();
+    auto cl = cq.AllocTensor<flashrt_bf16>();
     DataCopy(cl, cg, cols);
     cq.EnQue(cl);
     if (first < rows) {
-        auto r0 = rq.AllocTensor<bfloat16_t>();
+        auto r0 = rq.AllocTensor<flashrt_bf16>();
         DataCopy(r0, rg[(uint32_t)first * cols], cols);
         rq.EnQue(r0);
-        auto b0 = bq.AllocTensor<bfloat16_t>();
+        auto b0 = bq.AllocTensor<flashrt_bf16>();
         DataCopy(b0, bg[(uint32_t)first * cols], cols);
         bq.EnQue(b0);
     }
     // The branch's bias, read once for the launch beside the affine pair.
     auto bias = pbuf.Get<float>();
     if (branchBias) {
-        auto bl = pq.AllocTensor<bfloat16_t>();
+        auto bl = pq.AllocTensor<flashrt_bf16>();
         DataCopy(bl, pg, cols);
         pq.EnQue(bl);
-        bl = pq.DeQue<bfloat16_t>();
+        bl = pq.DeQue<flashrt_bf16>();
         Cast(bias, bl, RoundMode::CAST_NONE, cols);
         PipeBarrier<PIPE_V>();
         pq.FreeTensor(bl);
     }
-    gl = gq.DeQue<bfloat16_t>();
+    gl = gq.DeQue<flashrt_bf16>();
     Cast(gf, gl, RoundMode::CAST_NONE, cols);
     PipeBarrier<PIPE_V>();
     gq.FreeTensor(gl);
-    cl = cq.DeQue<bfloat16_t>();
+    cl = cq.DeQue<flashrt_bf16>();
     Cast(cf, cl, RoundMode::CAST_NONE, cols);
     PipeBarrier<PIPE_V>();
     cq.FreeTensor(cl);
@@ -129,15 +130,15 @@ __global__ __aicore__ void dit_add_layer_norm_kernel(GM_ADDR residual, GM_ADDR b
     for (int row = first; row < rows; row += GetBlockNum()) {
         const uint32_t base = (uint32_t)row * cols;
         if (row != first) {
-            auto rn = rq.AllocTensor<bfloat16_t>();
+            auto rn = rq.AllocTensor<flashrt_bf16>();
             DataCopy(rn, rg[base], cols);
             rq.EnQue(rn);
-            auto bn = bq.AllocTensor<bfloat16_t>();
+            auto bn = bq.AllocTensor<flashrt_bf16>();
             DataCopy(bn, bg[base], cols);
             bq.EnQue(bn);
         }
-        auto r = rq.DeQue<bfloat16_t>();
-        auto b = bq.DeQue<bfloat16_t>();
+        auto r = rq.DeQue<flashrt_bf16>();
+        auto b = bq.DeQue<flashrt_bf16>();
         Cast(x, r, RoundMode::CAST_NONE, cols);
         PipeBarrier<PIPE_V>();
         Cast(sq, b, RoundMode::CAST_NONE, cols);
@@ -152,7 +153,7 @@ __global__ __aicore__ void dit_add_layer_norm_kernel(GM_ADDR residual, GM_ADDR b
             // end-to-end cosine reads the missing rounding as drift -- it cost
             // the combined figure 0.9999614 -> 0.9999531 and the gripper
             // modality 0.9946 -> 0.9910 before this was put back.
-            auto rounded = hbuf.Get<bfloat16_t>();
+            auto rounded = hbuf.Get<flashrt_bf16>();
             Add(sq, sq, bias, cols);
             PipeBarrier<PIPE_V>();
             Cast(rounded, sq, RoundMode::CAST_RINT, cols);
@@ -165,13 +166,13 @@ __global__ __aicore__ void dit_add_layer_norm_kernel(GM_ADDR residual, GM_ADDR b
 
         // Round to BF16 first: this is the value the next block sees as its
         // residual, and the reference normalises exactly it.
-        auto t = tq.AllocTensor<bfloat16_t>();
+        auto t = tq.AllocTensor<flashrt_bf16>();
         Cast(t, x, RoundMode::CAST_RINT, cols);
         PipeBarrier<PIPE_V>();
         Cast(x, t, RoundMode::CAST_NONE, cols);
         PipeBarrier<PIPE_V>();
         tq.EnQue(t);
-        t = tq.DeQue<bfloat16_t>();
+        t = tq.DeQue<flashrt_bf16>();
         DataCopy(tg[base], t, cols);
         tq.FreeTensor(t);
 
@@ -201,11 +202,11 @@ __global__ __aicore__ void dit_add_layer_norm_kernel(GM_ADDR residual, GM_ADDR b
         PipeBarrier<PIPE_V>();
         Add(x, x, cf, cols);
         PipeBarrier<PIPE_V>();
-        auto n = nq.AllocTensor<bfloat16_t>();
+        auto n = nq.AllocTensor<flashrt_bf16>();
         Cast(n, x, RoundMode::CAST_RINT, cols);
         PipeBarrier<PIPE_V>();
         nq.EnQue(n);
-        n = nq.DeQue<bfloat16_t>();
+        n = nq.DeQue<flashrt_bf16>();
         DataCopy(ng[(uint32_t)row * pitch], n, cols);
         nq.FreeTensor(n);
     }

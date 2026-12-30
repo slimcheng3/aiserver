@@ -1,4 +1,6 @@
+#include "soc_config.h"
 #include "kernel_operator.h"
+#include "bf16_compat.h"
 using namespace AscendC;
 
 // The biased action GEMM rounds to BF16. The reference promotes its result
@@ -14,18 +16,18 @@ __global__ __aicore__ void euler_update_kernel(GM_ADDR x, GM_ADDR velocity,
     pipe.InitBuffer(yo, 1, 256 * 4);
     pipe.InitBuffer(temporary, 256 * 4);
     GlobalTensor<float> xg, yg;
-    GlobalTensor<bfloat16_t> vg;
+    GlobalTensor<flashrt_bf16> vg;
     xg.SetGlobalBuffer((__gm__ float*)x);
     yg.SetGlobalBuffer((__gm__ float*)out);
-    vg.SetGlobalBuffer((__gm__ bfloat16_t*)velocity);
+    vg.SetGlobalBuffer((__gm__ flashrt_bf16*)velocity);
     for(int offset = GetBlockIdx() * 256; offset < n; offset += GetBlockNum() * 256) {
         int count = n - offset < 256 ? n - offset : 256;
         auto a = xi.AllocTensor<float>();
-        auto v = vi.AllocTensor<bfloat16_t>();
+        auto v = vi.AllocTensor<flashrt_bf16>();
         DataCopy(a, xg[offset], count);
         DataCopy(v, vg[offset], count);
         xi.EnQue(a); vi.EnQue(v);
-        a = xi.DeQue<float>(); v = vi.DeQue<bfloat16_t>();
+        a = xi.DeQue<float>(); v = vi.DeQue<flashrt_bf16>();
         auto f = temporary.Get<float>();
         auto y = yo.AllocTensor<float>();
         Cast(f, v, RoundMode::CAST_NONE, count); PipeBarrier<PIPE_V>();
@@ -41,7 +43,7 @@ extern "C" int flashrt_npu_euler_update(void* stream, void* x, void* velocity,
     if(!x || !velocity || !out || n <= 0 || n % 32 || n > 2147483647 / 4
        || !(dt > 0.0f && dt <= 1.0f)) return 1;
     int blocks = (n + 255) / 256;
-    if(blocks > 40) blocks = 40;
+    if(blocks > FLASHRT_NPU_VEC_BLOCKS) blocks = FLASHRT_NPU_VEC_BLOCKS;
     euler_update_kernel<<<blocks, nullptr, stream>>>((uint8_t*)x,
         (uint8_t*)velocity, (uint8_t*)out, n, dt);
     return 0;

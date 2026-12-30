@@ -4,21 +4,35 @@ set -euo pipefail
 npu_repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 npu_toolkit_root="${ASCEND_TOOLKIT_HOME:-${ASCEND_HOME_PATH:-/usr/local/Ascend/ascend-toolkit/latest}}"
 npu_output_dir="${FLASHRT_NPU_BUILD_DIR:-$npu_repo_root/flash_rt/npu/lib}"
-# Ascend910B4 only, deliberately. The host tiling in csrc/npu/gu_tiling.cpp
-# names that part, several kernels divide work by its twenty cube cores, and it
-# is the only part any of this has been measured on. Widening the accepted set
-# would let the build produce libraries whose tiling is wrong for the target.
+# Dual-target: Ascend910B4 (dav-c220, 20 cube / 40 vec) and Ascend310P1
+# (dav-m200, 10 AICore / 8 vec). Host tiling and launch geometry follow the
+# selected SoC; mixing a library with the wrong device is refused at load.
 npu_soc_version="${ASCEND_SOC_VERSION:-Ascend910B4}"
-if [[ "$npu_soc_version" != "Ascend910B4" ]]; then
-    echo "The native kernels are validated for Ascend910B4 only (got $npu_soc_version)." >&2
-    exit 1
-fi
+case "$npu_soc_version" in
+    Ascend910B4)
+        npu_aicore_arch=dav-c220
+        npu_cube_cores=20
+        npu_vec_blocks=40
+        ;;
+    Ascend310P1)
+        npu_aicore_arch=dav-m200
+        npu_cube_cores=10
+        npu_vec_blocks=8
+        ;;
+    *)
+        echo "Unsupported ASCEND_SOC_VERSION=$npu_soc_version (want Ascend910B4 or Ascend310P1)." >&2
+        exit 1
+        ;;
+esac
 # Bumped whenever an exported entry point's signature or contract changes, so a
 # stale shared object is refused at load rather than called with wrong arguments.
 npu_abi_version="${FLASHRT_NPU_ABI_VERSION:-1}"
 npu_abi_defines=(
   "-DFLASHRT_NPU_SOC_VERSION=\"$npu_soc_version\""
   "-DFLASHRT_NPU_ABI_VERSION=$npu_abi_version"
+  "-DFLASHRT_NPU_CUBE_CORES=$npu_cube_cores"
+  "-DFLASHRT_NPU_VEC_BLOCKS=$npu_vec_blocks"
+  "-DFLASHRT_NPU_PLATFORM_NAME=\"$npu_soc_version\""
 )
 # Which models' kernels enter the build. A shared object that no selected model
 # loads has no business being compiled: a Pi0.5 deployment should not have to
@@ -47,6 +61,11 @@ for npu_switch in npu_enable_pi05 npu_enable_groot_n17; do
 done
 if [[ "$npu_enable_pi05" == "OFF" && "$npu_enable_groot_n17" == "OFF" ]]; then
     echo "no model selected: set FLASHRT_ENABLE_NPU_PI05=ON or FLASHRT_ENABLE_NPU_GROOT_N17=ON" >&2
+    exit 1
+fi
+# GR00T N1.7 kernels are still 910B4-shaped; refuse a silent wrong build on 310P.
+if [[ "$npu_soc_version" == "Ascend310P1" && "$npu_enable_groot_n17" == "ON" ]]; then
+    echo "FLASHRT_ENABLE_NPU_GROOT_N17 is not supported on Ascend310P1 yet." >&2
     exit 1
 fi
 mkdir -p "$npu_output_dir"
@@ -80,14 +99,18 @@ if [[ "$npu_enable_pi05" == "ON" ]]; then
      -I"$npu_toolkit_root/compiler/tikcpp/tikcfw" \
      -I"$npu_toolkit_root/compiler/tikcpp/tikcfw/impl" \
      -I"$npu_toolkit_root/compiler/tikcpp/tikcfw/interface" -I"$npu_toolkit_root/include" \
+     -I"$npu_repo_root/csrc/npu" \
      -o "$npu_output_dir/libflashrt_npu.so" "$npu_repo_root/csrc/npu/dispatch_910b.cpp"
     npu_tiling_object="$(mktemp "$npu_output_dir/gu_tiling.XXXXXX.o")"
     trap 'rm -f "$npu_tiling_object"' EXIT
     c++ -c -fPIC -O2 -std=c++17 \
+     "${npu_abi_defines[@]}" \
+     -I"$npu_repo_root/csrc/npu" \
      -I"$npu_arch_root/asc/include" -I"$npu_arch_root/asc/include/adv_api" \
      -I"$npu_arch_root/include" "$npu_repo_root/csrc/npu/gu_tiling.cpp" -o "$npu_tiling_object"
     "$npu_toolkit_root/bin/bisheng" -fPIC -shared -xcce -O2 -std=c++17 \
-     --cce-aicore-arch=dav-c220 "${npu_abi_defines[@]}" \
+     --cce-aicore-arch="$npu_aicore_arch" "${npu_abi_defines[@]}" \
+     -I"$npu_repo_root/csrc/npu" \
      -I"$npu_arch_root/asc/include" -I"$npu_arch_root/asc/include/adv_api" \
      -I"$npu_arch_root/asc" -I"$npu_arch_root/asc/impl/basic_api" \
      -I"$npu_arch_root/asc/impl/adv_api" -I"$npu_arch_root/include" \
@@ -100,30 +123,65 @@ if [[ "$npu_enable_pi05" == "ON" ]]; then
     # The decoder INT8 GEMM declares itself cube only at file scope, so it cannot
     # share a translation unit with the mixed gate/up kernel, and the kernel
     # headers define a per-unit tiling symbol, so it cannot share a library.
-    "$npu_toolkit_root/bin/bisheng" -fPIC -shared -xcce -O2 -std=c++17 \
-     --cce-aicore-arch=dav-c220 "${npu_abi_defines[@]}" \
-     -I"$npu_arch_root/asc/include" -I"$npu_arch_root/asc/include/adv_api" \
-     -I"$npu_arch_root/asc" -I"$npu_arch_root/asc/impl/basic_api" \
-     -I"$npu_arch_root/asc/impl/adv_api" -I"$npu_arch_root/include" \
-     -I"$npu_toolkit_root/compiler/tikcpp/tikcfw" \
-     -I"$npu_toolkit_root/compiler/tikcpp/tikcfw/impl" \
-     -I"$npu_toolkit_root/compiler/tikcpp/tikcfw/interface" \
-     "$npu_repo_root/csrc/npu/kernels/decoder_gemm_910b.cpp" \
-     -L"$npu_arch_root/lib64" -lascendalog -lruntime -ldl \
-     -o "$npu_output_dir/libflashrt_npu_decoder.so"
-    # Decode attention drives the cube and the vector cores inside one launch, so
-    # it is a mixed unit and cannot join either of the two above.
-    "$npu_toolkit_root/bin/bisheng" -fPIC -shared -xcce -O2 -std=c++17 \
-     --cce-aicore-arch=dav-c220 "${npu_abi_defines[@]}" \
-     -I"$npu_arch_root/asc/include" -I"$npu_arch_root/asc/include/adv_api" \
-     -I"$npu_arch_root/asc" -I"$npu_arch_root/asc/impl/basic_api" \
-     -I"$npu_arch_root/asc/impl/adv_api" -I"$npu_arch_root/include" \
-     -I"$npu_toolkit_root/compiler/tikcpp/tikcfw" \
-     -I"$npu_toolkit_root/compiler/tikcpp/tikcfw/impl" \
-     -I"$npu_toolkit_root/compiler/tikcpp/tikcfw/interface" \
-     "$npu_repo_root/csrc/npu/kernels/decode_attn_910b.cpp" \
-     -L"$npu_arch_root/lib64" -lascendalog -lruntime -ldl \
-     -o "$npu_output_dir/libflashrt_npu_attn.so"
+    # Decode GEMM / attention: full AscendC units on 910B4. On 310P, Fixpipe is
+    # unavailable, so these two ship as host ABI stubs (see NPU_310P.md); vector
+    # + gate/up cube still build as real kernels.
+    if [[ "$npu_soc_version" == "Ascend310P1" ]]; then
+        npu_decoder_tiling_obj="$(mktemp "$npu_output_dir/decoder_tiling.XXXXXX.o")"
+        # Keep both host tiling objects until the script exits.
+        trap 'rm -f "$npu_tiling_object" "$npu_decoder_tiling_obj"' EXIT
+        c++ -c -fPIC -O2 -std=c++17 \
+         "${npu_abi_defines[@]}" \
+         -I"$npu_repo_root/csrc/npu" \
+         -I"$npu_arch_root/asc/include" -I"$npu_arch_root/asc/include/adv_api" \
+         -I"$npu_arch_root/include" \
+         "$npu_repo_root/csrc/npu/kernels/decoder_tiling_310p.cpp" \
+         -o "$npu_decoder_tiling_obj"
+        "$npu_toolkit_root/bin/bisheng" -fPIC -shared -xcce -O2 -std=c++17 \
+         --cce-aicore-arch="$npu_aicore_arch" "${npu_abi_defines[@]}" \
+         -I"$npu_repo_root/csrc/npu" \
+         -I"$npu_arch_root/asc/include" -I"$npu_arch_root/asc/include/adv_api" \
+         -I"$npu_arch_root/asc" -I"$npu_arch_root/asc/impl/basic_api" \
+         -I"$npu_arch_root/asc/impl/adv_api" -I"$npu_arch_root/include" \
+         -I"$npu_toolkit_root/compiler/tikcpp/tikcfw" \
+         -I"$npu_toolkit_root/compiler/tikcpp/tikcfw/impl" \
+         -I"$npu_toolkit_root/compiler/tikcpp/tikcfw/interface" \
+         "$npu_repo_root/csrc/npu/kernels/decoder_gemm_310p.cpp" \
+         -x none "$npu_decoder_tiling_obj" \
+         -L"$npu_arch_root/lib64" -L"$npu_toolkit_root/lib64" \
+         -ltiling_api -lplatform -lregister -lascendalog -lruntime -lascendcl -ldl \
+         -o "$npu_output_dir/libflashrt_npu_decoder.so"
+        c++ -fPIC -shared -O2 -std=c++17 \
+         "${npu_abi_defines[@]}" \
+         -I"$npu_repo_root/csrc/npu" \
+         "$npu_repo_root/csrc/npu/kernels/decode_attn_310p.cpp" \
+         -o "$npu_output_dir/libflashrt_npu_attn.so"
+    else
+        "$npu_toolkit_root/bin/bisheng" -fPIC -shared -xcce -O2 -std=c++17 \
+         --cce-aicore-arch="$npu_aicore_arch" "${npu_abi_defines[@]}" \
+         -I"$npu_repo_root/csrc/npu" \
+         -I"$npu_arch_root/asc/include" -I"$npu_arch_root/asc/include/adv_api" \
+         -I"$npu_arch_root/asc" -I"$npu_arch_root/asc/impl/basic_api" \
+         -I"$npu_arch_root/asc/impl/adv_api" -I"$npu_arch_root/include" \
+         -I"$npu_toolkit_root/compiler/tikcpp/tikcfw" \
+         -I"$npu_toolkit_root/compiler/tikcpp/tikcfw/impl" \
+         -I"$npu_toolkit_root/compiler/tikcpp/tikcfw/interface" \
+         "$npu_repo_root/csrc/npu/kernels/decoder_gemm_910b.cpp" \
+         -L"$npu_arch_root/lib64" -lascendalog -lruntime -ldl \
+         -o "$npu_output_dir/libflashrt_npu_decoder.so"
+        "$npu_toolkit_root/bin/bisheng" -fPIC -shared -xcce -O2 -std=c++17 \
+         --cce-aicore-arch="$npu_aicore_arch" "${npu_abi_defines[@]}" \
+         -I"$npu_repo_root/csrc/npu" \
+         -I"$npu_arch_root/asc/include" -I"$npu_arch_root/asc/include/adv_api" \
+         -I"$npu_arch_root/asc" -I"$npu_arch_root/asc/impl/basic_api" \
+         -I"$npu_arch_root/asc/impl/adv_api" -I"$npu_arch_root/include" \
+         -I"$npu_toolkit_root/compiler/tikcpp/tikcfw" \
+         -I"$npu_toolkit_root/compiler/tikcpp/tikcfw/impl" \
+         -I"$npu_toolkit_root/compiler/tikcpp/tikcfw/interface" \
+         "$npu_repo_root/csrc/npu/kernels/decode_attn_910b.cpp" \
+         -L"$npu_arch_root/lib64" -lascendalog -lruntime -ldl \
+         -o "$npu_output_dir/libflashrt_npu_attn.so"
+    fi
 fi
 
 if [[ "$npu_enable_groot_n17" == "ON" ]]; then
@@ -134,6 +192,7 @@ if [[ "$npu_enable_groot_n17" == "ON" ]]; then
     "$npu_toolkit_root/bin/bisheng" -fPIC -shared -xcce -O2 -std=c++17 \
      --cce-soc-version="$npu_soc_version" --cce-soc-core-type=VecCore \
      "${npu_abi_defines[@]}" \
+     -I"$npu_repo_root/csrc/npu" \
      -I"$npu_toolkit_root/compiler/tikcpp/tikcfw" \
      -I"$npu_toolkit_root/compiler/tikcpp/tikcfw/impl" \
      -I"$npu_toolkit_root/compiler/tikcpp/tikcfw/interface" -I"$npu_toolkit_root/include" \
@@ -145,6 +204,7 @@ if [[ "$npu_enable_groot_n17" == "ON" ]]; then
     "$npu_toolkit_root/bin/bisheng" -fPIC -shared -xcce -O2 -std=c++17 \
      --cce-soc-version="$npu_soc_version" --cce-soc-core-type=VecCore \
      "${npu_abi_defines[@]}" \
+     -I"$npu_repo_root/csrc/npu" \
      -I"$npu_toolkit_root/compiler/tikcpp/tikcfw" \
      -I"$npu_toolkit_root/compiler/tikcpp/tikcfw/impl" \
      -I"$npu_toolkit_root/compiler/tikcpp/tikcfw/interface" -I"$npu_toolkit_root/include" \
@@ -154,7 +214,8 @@ if [[ "$npu_enable_groot_n17" == "ON" ]]; then
     # cannot share a translation unit with a cube-only one nor a library with any
     # other kernel unit.
     "$npu_toolkit_root/bin/bisheng" -fPIC -shared -xcce -O2 -std=c++17 \
-     --cce-aicore-arch=dav-c220 "${npu_abi_defines[@]}" \
+     --cce-aicore-arch="$npu_aicore_arch" "${npu_abi_defines[@]}" \
+     -I"$npu_repo_root/csrc/npu" \
      -I"$npu_arch_root/asc/include" -I"$npu_arch_root/asc/include/adv_api" \
      -I"$npu_arch_root/asc" -I"$npu_arch_root/asc/impl/basic_api" \
      -I"$npu_arch_root/asc/impl/adv_api" -I"$npu_arch_root/include" \
@@ -166,4 +227,4 @@ if [[ "$npu_enable_groot_n17" == "ON" ]]; then
      -o "$npu_output_dir/libflashrt_npu_groot_n17_dit_attn.so"
 fi
 
-echo "Ascend kernels in $npu_output_dir (pi05=$npu_enable_pi05 groot_n17=$npu_enable_groot_n17)"
+echo "Ascend kernels in $npu_output_dir (soc=$npu_soc_version arch=$npu_aicore_arch cube=$npu_cube_cores vec=$npu_vec_blocks pi05=$npu_enable_pi05 groot_n17=$npu_enable_groot_n17)"

@@ -1,8 +1,10 @@
 // INT8 gate/up GEMM with a BF16-rounded GELU product and static INT8 output.
 // Cube/Vector exchange uses two bounded GM slots per Cube core.
 // The caller owns scratch exclusively for the duration of execution.
+#include "soc_config.h"
 #define ASCENDC_CUBE_ONLY
 #include "kernel_operator.h"
+#include "bf16_compat.h"
 #include "lib/matmul_intf.h"
 #include "lib/quantization/ascend_quant.h"
 using namespace AscendC;
@@ -28,7 +30,7 @@ __global__ __aicore__ void flashrt_gu_int8_kernel(GM_ADDR aa,GM_ADDR bb,GM_ADDR 
   DataCopy(ib.Get<uint32_t>(),ixg,L);PipeBarrier<PIPE_ALL>();
  }
  int core=GetBlockIdx()/GetTaskRation(),nt=H/GH,mt=(M+SM-1)/SM,count=0;
- for(int tile=core;tile<mt*nt;tile+=20,++count){
+ for(int tile=core;tile<mt*nt;tile+=FLASHRT_NPU_CUBE_CORES,++count){
   // Column index outermost. Tiles go out as tile += 20, so consecutive indices
   // are the ones running at the same time; putting the mt tiles that share a
   // column block of B on consecutive indices means all but the first read that
@@ -40,7 +42,7 @@ __global__ __aicore__ void flashrt_gu_int8_kernel(GM_ADDR aa,GM_ADDR bb,GM_ADDR 
   if ASCEND_IS_AIC {
    if(count>=2)WaitEvent(6+slot);
    mm.SetTensorA(ag[m*K]);mm.SetTensorB(bg[n*K],true);mm.SetTail(cm,SN);
-   mm.IterateAll(work[off],0,true);mm.End();NotifyEvent<PIPE_FIX>(4+slot);
+   mm.IterateAll(work[off],0,true);mm.End();NotifyEvent<FLASHRT_NPU_AIC_NOTIFY_PIPE>(4+slot);
   }
   if ASCEND_IS_AIV {
    WaitEvent(4+slot);
@@ -51,7 +53,7 @@ __global__ __aicore__ void flashrt_gu_int8_kernel(GM_ADDR aa,GM_ADDR bb,GM_ADDR 
    for(int r0=GetSubBlockIdx()*R;r0<cm;r0+=2*R){
     int rows=cm-r0<R?cm-r0:R,len=rows*GH,total=rows*SN;
     auto in=iq.AllocTensor<int32_t>();DataCopy(in,work[off+r0*SN],total);iq.EnQue(in);in=iq.DeQue<int32_t>();
-    auto f=fb.Get<float>();auto g=gb.Get<float>();auto u=ub.Get<float>();auto tmp=tb.Get<float>();auto bf=bbuf.Get<bfloat16_t>();auto mult=in.ReinterpretCast<float>();
+    auto f=fb.Get<float>();auto g=gb.Get<float>();auto u=ub.Get<float>();auto tmp=tb.Get<float>();auto bf=bbuf.Get<flashrt_bf16>();auto mult=in.ReinterpretCast<float>();
     Cast(f,in,RoundMode::CAST_RINT,total);PipeBarrier<PIPE_V>();
     for(int r=0;r<rows;++r){
      Muls(mult[r*SN],scales,as.GetValue(r0+r),SN);
@@ -76,7 +78,7 @@ extern "C" int rtGetC2cCtrlAddr(uint64_t*,uint32_t*);
 extern "C" int flashrt_npu_gu_int8(void* stream,void* a,void* b,void* ws,void* acts,void* inv,void* ix,void* out,void* scratch,void* tiling,int M,int H,int K){
  if(!a||!b||!ws||!acts||!inv||!ix||!out||!scratch||!tiling||M<=0||H%512||H<=0||K<=0||K%32||M>4096||H>65536||K>65536||2LL*H*K>2147483647LL)return 1;
  uint64_t sync=0;uint32_t len=0;int rc=rtGetC2cCtrlAddr(&sync,&len);if(rc)return rc;
- flashrt_gu_int8_kernel<<<20,nullptr,stream>>>((uint8_t*)a,(uint8_t*)b,(uint8_t*)ws,(uint8_t*)acts,(uint8_t*)inv,(uint8_t*)ix,(uint8_t*)out,(uint8_t*)scratch,(uint8_t*)tiling,M,H,K,sync);return 0;
+ flashrt_gu_int8_kernel<<<FLASHRT_NPU_CUBE_CORES,nullptr,stream>>>((uint8_t*)a,(uint8_t*)b,(uint8_t*)ws,(uint8_t*)acts,(uint8_t*)inv,(uint8_t*)ix,(uint8_t*)out,(uint8_t*)scratch,(uint8_t*)tiling,M,H,K,sync);return 0;
 }
 
 #include "../abi.h"

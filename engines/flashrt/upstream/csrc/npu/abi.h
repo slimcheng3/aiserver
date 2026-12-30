@@ -19,6 +19,12 @@
 #ifndef FLASHRT_NPU_ABI_VERSION
 #error "build the Ascend kernels with scripts/npu/build.sh; FLASHRT_NPU_ABI_VERSION is unset"
 #endif
+#ifndef FLASHRT_NPU_CUBE_CORES
+#error "build the Ascend kernels with scripts/npu/build.sh; FLASHRT_NPU_CUBE_CORES is unset"
+#endif
+#ifndef FLASHRT_NPU_VEC_BLOCKS
+#error "build the Ascend kernels with scripts/npu/build.sh; FLASHRT_NPU_VEC_BLOCKS is unset"
+#endif
 
 extern "C" const char* flashrt_npu_soc_version() {
     return FLASHRT_NPU_SOC_VERSION;
@@ -26,4 +32,12 @@ extern "C" const char* flashrt_npu_soc_version() {
 
 extern "C" int flashrt_npu_abi_version() {
     return FLASHRT_NPU_ABI_VERSION;
+}
+
+extern "C" int flashrt_npu_cube_cores() {
+    return FLASHRT_NPU_CUBE_CORES;
+}
+
+extern "C" int flashrt_npu_vec_blocks() {
+    return FLASHRT_NPU_VEC_BLOCKS;
 }

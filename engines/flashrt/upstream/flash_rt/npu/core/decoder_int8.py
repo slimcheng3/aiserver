@@ -55,6 +55,7 @@ class DecoderGemmLibrary:
                 "graph construction") from exc
         from flash_rt.npu.core import abi
         abi.verify(self.library, "decoder GEMM")
+        self.cube_cores = abi.cube_cores(self.library)
         self.launch = self.library.flashrt_npu_decoder_gemm
         self.launch.argtypes = [C.c_void_p] * 5 + [C.c_int] * 9
         self.launch.restype = C.c_int
@@ -323,7 +324,7 @@ class DecoderInt8Projection:
         code = self.library.launch(torch.npu.current_stream(self.out.device).npu_stream,
             activation.data_ptr(), self.weight.data_ptr(), self.dequant[step].data_ptr(),
             self.out.data_ptr(), rows, columns, k,
-            self.columns, self.depth, _L0C_ROWS, 20, _WRITE_GRAIN, int(self.nz))
+            self.columns, self.depth, _L0C_ROWS, self.library.cube_cores, _WRITE_GRAIN, int(self.nz))
         if code:
             raise RuntimeError(f"native decoder GEMM rejected arguments: {code}")
         return self.out

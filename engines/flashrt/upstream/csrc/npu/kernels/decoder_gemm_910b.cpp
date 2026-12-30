@@ -7,8 +7,10 @@
 // gate/up shape. This owns the pipeline directly: nd2nz straight into L1, one
 // 2D load into L0, Mmad, and the per-output-channel dequant applied by fixpipe
 // on the way out as FP16. Nothing touches the vector cores.
+#include "soc_config.h"
 #define ASCENDC_CUBE_ONLY
 #include "kernel_operator.h"
+#include "bf16_compat.h"
 using namespace AscendC;
 
 // Fixpipe writes the result rows in NT-wide pieces. Two cores writing pieces
@@ -159,7 +161,7 @@ extern "C" int flashrt_npu_decoder_gemm(void* stream, void* a, void* b, void* de
     if (!stream || !a || !b || !deq || !c) { return 1; }
     if (M <= 0 || M > 256 || N <= 0 || N % 16 || K <= 0 || K % 32) { return 2; }
     if (NT <= 0 || NT % 16 || NT > N || KT <= 0 || KT % 32 || K % KT) { return 3; }
-    if ((long long)NT * KT > 32768 || cores <= 0 || cores > 20) { return 4; }
+    if ((long long)NT * KT > 32768 || cores <= 0 || cores > FLASHRT_NPU_CUBE_CORES) { return 4; }
     // A K-split only accumulates correctly when the L0B slot is exactly half the
     // buffer; a smaller slot silently drops part of the second step.
     if (K / KT > 1 && NT * KT != 32768) { return 5; }

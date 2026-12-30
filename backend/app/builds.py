@@ -248,8 +248,10 @@ def _ensure_bases(job_id: str, text: str, overrides: dict[str, str]) -> int:
     return 0
 
 
+# 9.1 devel: toolkit/bin/bisheng；8.3 镜像常在 compiler/ccec_compiler/bin。
 _TOOLKIT_PROBE = (
-    "if test -x /usr/local/Ascend/ascend-toolkit/latest/bin/bisheng; then "
+    "if test -x /usr/local/Ascend/ascend-toolkit/latest/bin/bisheng "
+    "|| test -x /usr/local/Ascend/ascend-toolkit/latest/compiler/ccec_compiler/bin/bisheng; then "
     "echo /usr/local/Ascend/ascend-toolkit/latest; "
     "elif test -x /usr/local/Ascend/cann/bin/bisheng; then "
     "echo /usr/local/Ascend/cann; else exit 1; fi"

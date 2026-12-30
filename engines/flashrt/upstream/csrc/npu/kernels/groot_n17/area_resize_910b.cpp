@@ -24,6 +24,7 @@
 // times, and rounding the accumulator once instead is off by one least
 // significant bit on about eight percent of the pixels.
 #include "kernel_operator.h"
+#include "bf16_compat.h"
 using namespace AscendC;
 
 namespace flashrt_area_resize {

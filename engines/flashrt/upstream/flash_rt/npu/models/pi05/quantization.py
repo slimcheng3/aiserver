@@ -177,7 +177,8 @@ def prepare_encoder_mlp(weights, rows):
     if not sites:
         return weights
     first = next(iter(sites.values()))
-    workspace = torch.empty(20 * 2 * 128 * 1024, dtype=torch.int32, device=first.packed.packed.device)
+    cores = getattr(first.packed.library, "cube_cores", 20)
+    workspace = torch.empty(cores * 2 * 128 * 1024, dtype=torch.int32, device=first.packed.packed.device)
     result = dict(weights)
     for key, value in sites.items():
         result[key] = value.prepare(rows, workspace)

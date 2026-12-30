@@ -17,6 +17,8 @@ class GuLibrary:
                 'graph construction') from exc
         from flash_rt.npu.core import abi
         abi.verify(self.library, 'gate/up cube')
+        self.cube_cores = abi.cube_cores(self.library)
+        self.workspace_elems = self.cube_cores * 2 * 128 * 1024
         self.launch = self.library.flashrt_npu_gu_int8
         self.launch.argtypes = [C.c_void_p] * 10 + [C.c_int] * 3
         self.launch.restype = C.c_int
@@ -59,9 +61,12 @@ class GuInt8Weights:
             if (scale.shape != (rows,) or scale.dtype != torch.float32
                     or scale.device != self.packed.device or not scale.is_contiguous()):
                 raise ValueError('gate/up row scales must be contiguous FP32 vectors on the weight device')
+        need = self.library.workspace_elems
         if (workspace.dtype != torch.int32 or workspace.device != self.packed.device
-                or not workspace.is_contiguous() or workspace.numel() < 20 * 2 * 128 * 1024):
-            raise ValueError('gate/up requires an exclusive contiguous 20 MiB INT32 workspace')
+                or not workspace.is_contiguous() or workspace.numel() < need):
+            raise ValueError(
+                f'gate/up requires an exclusive contiguous INT32 workspace of '
+                f'at least {need} elements ({self.library.cube_cores} cores)')
         hb = C.create_string_buffer(4096)
         size = self.library.tiling(hb, 4096, rows, 1024, self.columns, 128, 1024, 128, 128, 256)
         if size <= 0:

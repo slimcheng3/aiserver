@@ -10,7 +10,7 @@ const NOTE: Record<string, string> = {
   "local/sam3-ascend-engine:latest": "同一份 SAM 3 服务代码。底包按本机昇腾芯片选：310P 用 310p 底包，910 用 910 底包。权重不进镜像。",
   "local/genpose2-engine:latest": "推理代码在 engines/genpose2/upstream。构建时编译 PointNet2，DINOv2 骨干打进镜像；Score/Energy/Scale 三个 pth 不进镜像。",
   "local/vllm-engine:latest": "官方 vllm-openai 镜像。OpenAI 兼容接口，端口 8000；权重是带配置和 tokenizer 的模型目录，不进镜像。",
-  "local/flashrt-engine:latest": "推理代码在 engines/flashrt/upstream。构建时按本机 GPU/NPU 编译内核（4090=sm89，Orin=sm87，昇腾走 NPU 脚本）。权重不进镜像。",
+  "local/flashrt-engine:latest": "推理代码在 engines/flashrt/upstream。构建时按本机 GPU/NPU 编译内核（4090=sm89，Orin=sm87；昇腾 310P1=Ascend310P1，910B4=Ascend910B4）。权重不进镜像。",
   "local/base-cuda128-torch:latest": "只有 CUDA 12.8、Python 和 PyTorch。英伟达机器上，新运行时默认从这张镜像长出来。",
 };
 
@@ -244,7 +244,7 @@ function listingRule(device: EnvironmentInfo["device"] | undefined): string {
 
 function runtimeNote(runtime: RuntimeInfo, device: EnvironmentInfo["device"] | undefined): string | undefined {
   if (runtime.image === "local/flashrt-engine:latest" && device === "ascend") {
-    return "推理代码在 engines/flashrt/upstream。构建时按本机昇腾型号编译内核。权重不进镜像。";
+    return "推理代码在 engines/flashrt/upstream。构建时按本机昇腾型号编译内核（310P1 / 910B4）。权重不进镜像。";
   }
   return NOTE[runtime.image];
 }

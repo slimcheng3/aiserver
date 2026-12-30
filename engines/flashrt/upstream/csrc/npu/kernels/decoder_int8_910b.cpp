@@ -7,7 +7,9 @@
 // AdaRMS gains an INT8 norm output and an FP16 branch input, the gated GELU
 // reads the FP16 gate/up slab and emits the INT8 the down projection consumes,
 // and the decoder rotary reads the FP16 QKV slab.
+#include "soc_config.h"
 #include "kernel_operator.h"
+#include "bf16_compat.h"
 #include "lib/quantization/ascend_quant.h"
 using namespace AscendC;
 
@@ -32,15 +34,15 @@ __aicore__ inline void gated_ada_quant_impl(GM_ADDR residual, GM_ADDR branch, GM
     pipe.InitBuffer(bbuf, 2 * D); pipe.InitBuffer(rbuf, 256); pipe.InitBuffer(workbuf, 4 * D);
     pipe.InitBuffer(qbuf, 8 * D);
     GlobalTensor<float> rg, sg, ug, ivg;
-    GlobalTensor<bfloat16_t> gg, cg;
+    GlobalTensor<flashrt_bf16> gg, cg;
     GlobalTensor<BR> bg;
     GlobalTensor<NM> ng;
     rg.SetGlobalBuffer((__gm__ float*)residual); sg.SetGlobalBuffer((__gm__ float*)shift);
-    ug.SetGlobalBuffer((__gm__ float*)updated); cg.SetGlobalBuffer((__gm__ bfloat16_t*)gamma);
+    ug.SetGlobalBuffer((__gm__ float*)updated); cg.SetGlobalBuffer((__gm__ flashrt_bf16*)gamma);
     ng.SetGlobalBuffer((__gm__ NM*)norm);
     if (has_branch) {
         bg.SetGlobalBuffer((__gm__ BR*)branch);
-        gg.SetGlobalBuffer((__gm__ bfloat16_t*)gate);
+        gg.SetGlobalBuffer((__gm__ flashrt_bf16*)gate);
     }
     float qs = 1.0f;
     if (QUANT) {
@@ -48,16 +50,16 @@ __aicore__ inline void gated_ada_quant_impl(GM_ADDR residual, GM_ADDR branch, GM
         qs = ivg.GetValue(0);
     }
     for (int row = GetBlockIdx(); row < rows; row += GetBlockNum()) {
-        auto r = rq.AllocTensor<float>(); auto c = cq.AllocTensor<bfloat16_t>();
+        auto r = rq.AllocTensor<float>(); auto c = cq.AllocTensor<flashrt_bf16>();
         auto s = sq.AllocTensor<float>();
         DataCopy(r, rg[row * D], D); DataCopy(c, cg, D); DataCopy(s, sg, D);
         rq.EnQue(r); cq.EnQue(c); sq.EnQue(s);
-        r = rq.DeQue<float>(); c = cq.DeQue<bfloat16_t>(); s = sq.DeQue<float>();
+        r = rq.DeQue<float>(); c = cq.DeQue<flashrt_bf16>(); s = sq.DeQue<float>();
         auto x = xbuf.Get<float>(); auto tmp = tbuf.Get<float>(); auto gf = gbuf.Get<float>();
-        auto bf = bbuf.Get<bfloat16_t>();
+        auto bf = bbuf.Get<flashrt_bf16>();
         auto u = uq.AllocTensor<float>(); auto n = nq.AllocTensor<NM>();
         if (has_branch) {
-            auto b = bq.AllocTensor<BR>(); auto g = gq.AllocTensor<bfloat16_t>();
+            auto b = bq.AllocTensor<BR>(); auto g = gq.AllocTensor<flashrt_bf16>();
             // A cube kernel whose output row is narrower than one write region
             // cannot hand out its column tiles to every core safely, so the two
             // narrow projections write fractal NZ instead and the row is
@@ -69,7 +71,7 @@ __aicore__ inline void gated_ada_quant_impl(GM_ADDR residual, GM_ADDR branch, GM
                 DataCopy(b, bg[row * D], D);
             }
             DataCopy(g, gg, D); bq.EnQue(b); gq.EnQue(g);
-            b = bq.DeQue<BR>(); g = gq.DeQue<bfloat16_t>();
+            b = bq.DeQue<BR>(); g = gq.DeQue<flashrt_bf16>();
             Cast(x, b, RoundMode::CAST_NONE, D); Cast(gf, g, RoundMode::CAST_NONE, D);
             PipeBarrier<PIPE_V>();
             Mul(tmp, x, gf, D); PipeBarrier<PIPE_V>();
@@ -104,7 +106,7 @@ __aicore__ inline void gated_ada_quant_impl(GM_ADDR residual, GM_ADDR branch, GM
             AscendQuant(n.template ReinterpretCast<int8_t>(), tmp, qbuf.Get<uint8_t>(),
                         1.0f, 0.0f, D);
         } else {
-            Cast(n.template ReinterpretCast<bfloat16_t>(), tmp, RoundMode::CAST_RINT, D);
+            Cast(n.template ReinterpretCast<flashrt_bf16>(), tmp, RoundMode::CAST_RINT, D);
         }
         nq.EnQue(n); uq.EnQue(u);
         rq.FreeTensor(r); cq.FreeTensor(c); sq.FreeTensor(s);
@@ -123,9 +125,9 @@ __aicore__ inline void gated_ada_quant_impl(GM_ADDR residual, GM_ADDR branch, GM
         gated_ada_quant_impl<BR, NM>(residual, branch, gate, gamma, shift, norm, updated, inv,     \
                            rows, has_branch, branch_nz);                                 \
     }
-GATED_ADA_QUANT_ENTRY(gated_ada_quant_bb, bfloat16_t, bfloat16_t)
-GATED_ADA_QUANT_ENTRY(gated_ada_quant_bq, bfloat16_t, int8_t)
-GATED_ADA_QUANT_ENTRY(gated_ada_quant_hb, half, bfloat16_t)
+GATED_ADA_QUANT_ENTRY(gated_ada_quant_bb, flashrt_bf16, flashrt_bf16)
+GATED_ADA_QUANT_ENTRY(gated_ada_quant_bq, flashrt_bf16, int8_t)
+GATED_ADA_QUANT_ENTRY(gated_ada_quant_hb, half, flashrt_bf16)
 GATED_ADA_QUANT_ENTRY(gated_ada_quant_hq, half, int8_t)
 
 extern "C" int flashrt_npu_gated_ada_quant(void* stream, void* residual, void* branch, void* gate,
@@ -134,7 +136,7 @@ extern "C" int flashrt_npu_gated_ada_quant(void* stream, void* residual, void* b
     if (!residual || !gamma || !shift || !norm || !updated || rows <= 0 ||
         rows > 2147483647 / ADA_D || (has_branch && (!branch || !gate)) ||
         (norm_int8 && !inv)) { return 1; }
-    const int blocks = rows < 40 ? rows : 40;
+    const int blocks = rows < FLASHRT_NPU_VEC_BLOCKS ? rows : FLASHRT_NPU_VEC_BLOCKS;
     if (branch_fp16) {
         if (norm_int8) {
             gated_ada_quant_hq<<<blocks, nullptr, stream>>>((uint8_t*)residual, (uint8_t*)branch,
@@ -185,7 +187,7 @@ __global__ __aicore__ void geglu_quant_kernel(GM_ADDR gu, GM_ADDR inv, GM_ADDR o
             DataCopy(g, gug[base + col], n); DataCopy(u, gug[base + h + col], n);
             gq.EnQue(g); uq.EnQue(u);
             g = gq.DeQue<half>(); u = uq.DeQue<half>();
-            auto x = xb.Get<float>(); auto t = tb.Get<float>(); auto bf = bb.Get<bfloat16_t>();
+            auto x = xb.Get<float>(); auto t = tb.Get<float>(); auto bf = bb.Get<flashrt_bf16>();
             auto o = oq.AllocTensor<int8_t>();
             Cast(x, g, RoundMode::CAST_NONE, n); PipeBarrier<PIPE_V>();
             Mul(t, x, x, n); PipeBarrier<PIPE_V>();
@@ -216,7 +218,7 @@ extern "C" int flashrt_npu_geglu_quant(void* stream, void* gu, void* inv, void* 
                                        int rows, int h) {
     if (!gu || !inv || !out || rows <= 0 || h <= 0 || h % 32 ||
         rows > 2147483647 / (2 * h)) { return 1; }
-    geglu_quant_kernel<<<rows < 40 ? rows : 40, nullptr, stream>>>((uint8_t*)gu, (uint8_t*)inv,
+    geglu_quant_kernel<<<rows < FLASHRT_NPU_VEC_BLOCKS ? rows : FLASHRT_NPU_VEC_BLOCKS, nullptr, stream>>>((uint8_t*)gu, (uint8_t*)inv,
         (uint8_t*)out, rows, h);
     return 0;
 }
@@ -235,12 +237,12 @@ __global__ __aicore__ void decoder_rope_fp16_kernel(GM_ADDR qkv, GM_ADDR cos, GM
     pipe.InitBuffer(sq, 1, 1024); pipe.InitBuffer(oq, 1, 512);
     pipe.InitBuffer(xfbuf, 1024); pipe.InitBuffer(yfbuf, 1024); pipe.InitBuffer(tmpbuf, 1024);
     GlobalTensor<half> xg;
-    GlobalTensor<bfloat16_t> qg, kg, vg;
+    GlobalTensor<flashrt_bf16> qg, kg, vg;
     GlobalTensor<float> cg, sg;
     xg.SetGlobalBuffer((__gm__ half*)qkv);
-    qg.SetGlobalBuffer((__gm__ bfloat16_t*)query);
-    kg.SetGlobalBuffer((__gm__ bfloat16_t*)keys);
-    vg.SetGlobalBuffer((__gm__ bfloat16_t*)values);
+    qg.SetGlobalBuffer((__gm__ flashrt_bf16*)query);
+    kg.SetGlobalBuffer((__gm__ flashrt_bf16*)keys);
+    vg.SetGlobalBuffer((__gm__ flashrt_bf16*)values);
     cg.SetGlobalBuffer((__gm__ float*)cos); sg.SetGlobalBuffer((__gm__ float*)sin);
     for (int unit = GetBlockIdx(); unit < rows * 10; unit += GetBlockNum()) {
         const int row = unit / 10, head = unit % 10;
@@ -248,7 +250,7 @@ __global__ __aicore__ void decoder_rope_fp16_kernel(GM_ADDR qkv, GM_ADDR cos, GM
         DataCopy(x, xg[row * 2560 + head * 256], 256);
         iq.EnQue(x);
         x = iq.DeQue<half>();
-        auto y = oq.AllocTensor<bfloat16_t>();
+        auto y = oq.AllocTensor<flashrt_bf16>();
         auto xf = xfbuf.Get<float>(); auto yf = yfbuf.Get<float>(); auto tmp = tmpbuf.Get<float>();
         Cast(xf, x, RoundMode::CAST_NONE, 256); PipeBarrier<PIPE_V>();
         if (head < 9) {
@@ -266,7 +268,7 @@ __global__ __aicore__ void decoder_rope_fp16_kernel(GM_ADDR qkv, GM_ADDR cos, GM
         } else {
             Cast(y, xf, RoundMode::CAST_RINT, 256);
         }
-        oq.EnQue(y); iq.FreeTensor(x); y = oq.DeQue<bfloat16_t>();
+        oq.EnQue(y); iq.FreeTensor(x); y = oq.DeQue<flashrt_bf16>();
         if (head < 8) DataCopy(qg[row * 2048 + head * 256], y, 256);
         else if (head == 8) DataCopy(kg[(prefix + row) * 256], y, 256);
         else DataCopy(vg[(prefix + row) * 256], y, 256);
@@ -278,7 +280,7 @@ extern "C" int flashrt_npu_decoder_rope_fp16(void* stream, void* qkv, void* cos,
     void* query, void* keys, void* values, int prefix, int rows) {
     if (!qkv || !cos || !sin || !query || !keys || !values || prefix < 0 || rows <= 0 ||
         rows > 2147483647 / 2560 || prefix > 2147483647 / 256 - rows) { return 1; }
-    decoder_rope_fp16_kernel<<<40, nullptr, stream>>>((uint8_t*)qkv, (uint8_t*)cos, (uint8_t*)sin,
+    decoder_rope_fp16_kernel<<<FLASHRT_NPU_VEC_BLOCKS, nullptr, stream>>>((uint8_t*)qkv, (uint8_t*)cos, (uint8_t*)sin,
         (uint8_t*)query, (uint8_t*)keys, (uint8_t*)values, prefix, rows);
     return 0;
 }

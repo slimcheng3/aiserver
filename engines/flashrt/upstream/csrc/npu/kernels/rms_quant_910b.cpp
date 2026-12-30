@@ -1,4 +1,6 @@
+#include "soc_config.h"
 #include "kernel_operator.h"
+#include "bf16_compat.h"
 #include "lib/quantization/ascend_quant.h"
 using namespace AscendC;
 
@@ -29,46 +31,46 @@ __global__ __aicore__ void rms_quant_kernel(GM_ADDR input, GM_ADDR other, GM_ADD
     pipe.InitBuffer(work, 4 * D);
     pipe.InitBuffer(qtemp, 8 * D);
 
-    GlobalTensor<bfloat16_t> xg, og, gg, rg;
+    GlobalTensor<flashrt_bf16> xg, og, gg, rg;
     GlobalTensor<float> ig;
     GlobalTensor<int8_t> qg;
 
-    xg.SetGlobalBuffer((__gm__ bfloat16_t*)input);
-    og.SetGlobalBuffer((__gm__ bfloat16_t*)other);
-    gg.SetGlobalBuffer((__gm__ bfloat16_t*)gamma);
-    rg.SetGlobalBuffer((__gm__ bfloat16_t*)residual);
+    xg.SetGlobalBuffer((__gm__ flashrt_bf16*)input);
+    og.SetGlobalBuffer((__gm__ flashrt_bf16*)other);
+    gg.SetGlobalBuffer((__gm__ flashrt_bf16*)gamma);
+    rg.SetGlobalBuffer((__gm__ flashrt_bf16*)residual);
     ig.SetGlobalBuffer((__gm__ float*)inverse);
     qg.SetGlobalBuffer((__gm__ int8_t*)quantized);
 
-    auto gl = gq.AllocTensor<bfloat16_t>();
+    auto gl = gq.AllocTensor<flashrt_bf16>();
     DataCopy(gl, gg, D);
     gq.EnQue(gl);
-    gl = gq.DeQue<bfloat16_t>();
+    gl = gq.DeQue<flashrt_bf16>();
     auto gf = gb.Get<float>();
     Cast(gf, gl, RoundMode::CAST_NONE, D);
     PipeBarrier<PIPE_V>();
     gq.FreeTensor(gl);
 
     for (int row = GetBlockIdx(); row < rows; row += GetBlockNum()) {
-        auto xl = xq.AllocTensor<bfloat16_t>();
+        auto xl = xq.AllocTensor<flashrt_bf16>();
         DataCopy(xl, xg[row * D], D);
         xq.EnQue(xl);
-        xl = xq.DeQue<bfloat16_t>();
+        xl = xq.DeQue<flashrt_bf16>();
 
         auto x = xb.Get<float>();
         auto t = tb.Get<float>();
-        auto bf = bb.Get<bfloat16_t>();
+        auto bf = bb.Get<flashrt_bf16>();
         auto q = qq.AllocTensor<int8_t>();
-        auto r = rq.AllocTensor<bfloat16_t>();
+        auto r = rq.AllocTensor<flashrt_bf16>();
 
         Cast(x, xl, RoundMode::CAST_NONE, D);
         PipeBarrier<PIPE_V>();
 
         if (add) {
-            auto o = oq.AllocTensor<bfloat16_t>();
+            auto o = oq.AllocTensor<flashrt_bf16>();
             DataCopy(o, og[row * D], D);
             oq.EnQue(o);
-            o = oq.DeQue<bfloat16_t>();
+            o = oq.DeQue<flashrt_bf16>();
             Cast(t, o, RoundMode::CAST_NONE, D);
             PipeBarrier<PIPE_V>();
             Add(t, x, t, D);
@@ -111,7 +113,7 @@ __global__ __aicore__ void rms_quant_kernel(GM_ADDR input, GM_ADDR other, GM_ADD
         rq.EnQue(r);
         xq.FreeTensor(xl);
         q = qq.DeQue<int8_t>();
-        r = rq.DeQue<bfloat16_t>();
+        r = rq.DeQue<flashrt_bf16>();
         DataCopy(qg[row * D], q, D);
         if (add) DataCopy(rg[row * D], r, D);
         qq.FreeTensor(q);
@@ -125,7 +127,7 @@ extern "C" int flashrt_npu_rms_row_quant(void* stream, void* input, void* other,
     if (!input || !gamma || !inverse || !quantized || !residual || (add != 0 && add != 1) ||
         rows <= 0 || rows > 2147483647 / 2048 || (add && !other)) return 1;
 
-    rms_quant_kernel<<<rows < 40 ? rows : 40, nullptr, stream>>>((uint8_t*)input, (uint8_t*)other, (uint8_t*)gamma, (uint8_t*)inverse,
+    rms_quant_kernel<<<rows < FLASHRT_NPU_VEC_BLOCKS ? rows : FLASHRT_NPU_VEC_BLOCKS, nullptr, stream>>>((uint8_t*)input, (uint8_t*)other, (uint8_t*)gamma, (uint8_t*)inverse,
                      (uint8_t*)quantized, (uint8_t*)residual, rows, add);
     return 0;
 

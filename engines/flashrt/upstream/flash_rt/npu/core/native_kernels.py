@@ -4,15 +4,56 @@ import ctypes as C
 import os
 from pathlib import Path
 
+_ASCEND_RUNTIME_READY = False
+
+
+def preload_ascend_runtime() -> None:
+    """Make libruntime symbols visible to later kernel CDLL loads.
+
+    The vector dispatch library is compiled without NEEDED libruntime.so, so
+    ``rtFunctionRegister`` stays undefined unless the process already loaded
+    the Ascend runtime with RTLD_GLOBAL. torch_npu loads that library locally.
+    """
+    global _ASCEND_RUNTIME_READY
+    if _ASCEND_RUNTIME_READY:
+        return
+    mode = getattr(C, "RTLD_GLOBAL", 0)
+    names = ["libruntime.so"]
+    toolkit = os.environ.get("ASCEND_TOOLKIT_HOME") or os.environ.get("ASCEND_HOME_PATH") or ""
+    if toolkit:
+        root = Path(toolkit)
+        names.extend(
+            [
+                str(root / "lib64" / "libruntime.so"),
+                str(root / "aarch64-linux" / "lib64" / "libruntime.so"),
+                str(root / "x86_64-linux" / "lib64" / "libruntime.so"),
+            ]
+        )
+    for name in names:
+        try:
+            C.CDLL(name, mode=mode)
+            _ASCEND_RUNTIME_READY = True
+            return
+        except OSError:
+            continue
+
+
+def load_kernel_library(path: Path | str):
+    preload_ascend_runtime()
+    return C.CDLL(str(path))
+
 
 class _NativeLibrary:
     def __init__(self):
         library = os.environ.get("FLASHRT_NPU_LIBRARY")
         path = Path(library) if library else Path(__file__).parents[1] / "lib" / "libflashrt_npu.so"
         try:
-            self.library = C.CDLL(str(path))
+            self.library = load_kernel_library(path)
         except OSError as exc:
-            raise ImportError("Build the Ascend kernels with scripts/npu/build.sh before NPU graph construction") from exc
+            raise ImportError(
+                "Build the Ascend kernels with scripts/npu/build.sh before NPU graph construction"
+                f": {exc}"
+            ) from exc
         from flash_rt.npu.core import abi
         abi.verify(self.library, "dispatch")
 

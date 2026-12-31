@@ -4,7 +4,9 @@ import torch
 from dataclasses import dataclass, replace
 
 from flash_rt.core.calibration import accumulate_amax
-from flash_rt.npu.core.linear import RowCalibrationWeight, StaticRowInt8Weight, StaticRowInt8Group
+from flash_rt.npu.core.linear import (
+    RowCalibrationWeight, StaticRowInt8Weight, StaticRowInt8Group, cann_attention_inputs,
+)
 from .pipeline import _DP, _EP, ENC_L, ENC_NH, ENC_NKV, ENC_HD
 
 
@@ -130,12 +132,15 @@ class AttentionQuantProjection:
 
     def __call__(self, q, k, v):
         import torch_npu
+        q_attn, k_attn, v_attn, restore = cann_attention_inputs(q, k, v)
         out = torch_npu.npu_prompt_flash_attention(
-            q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0),
+            q_attn.unsqueeze(0), k_attn.unsqueeze(0), v_attn.unsqueeze(0),
             num_heads=ENC_NH, num_key_value_heads=ENC_NKV,
             input_layout="BSH", scale_value=ENC_HD ** -0.5,
             pre_tokens=2147483647, next_tokens=2147483647,
             quant_scale2=self.inverse_scale).reshape(q.shape)
+        if restore is not None:
+            out = out.to(restore)
         acts, _, _ = self.weight.scales_for_rows(q.shape[0], q.shape[1], q.device)
         return self.weight.project_quantized(out, acts, q.shape, q.dtype)
 

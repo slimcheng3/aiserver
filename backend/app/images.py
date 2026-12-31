@@ -137,6 +137,69 @@ def parse_ascend_chip(text: str) -> str:
     return ""
 
 
+_NVIDIA_MODELS = ("5090", "5080", "4090", "4080", "4070", "3090", "3080")
+
+
+def parse_nvidia_model(name: str) -> str:
+    """从 nvidia-smi 的 GPU 名称里认型号，例如 4090、5090、Orin。认不出返回空。"""
+    text = (name or "").upper().replace(" ", "")
+    for token in _NVIDIA_MODELS:
+        if token in text:
+            return token
+    if "ORIN" in text:
+        return "Orin"
+    if "THOR" in text:
+        return "Thor"
+    return ""
+
+
+def ascend_model() -> str:
+    """本机昇腾型号：310P 或 910B。认不出返回空。"""
+    chip = ascend_chip()
+    if chip == "310p":
+        return "310P"
+    if chip == "910":
+        return "910B"
+    return ""
+
+
+def nvidia_gpu_name() -> str:
+    if shutil.which("nvidia-smi") is None:
+        return ""
+    try:
+        completed = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    if completed.returncode != 0:
+        return ""
+    line = (completed.stdout or "").splitlines()
+    return line[0].strip() if line else ""
+
+
+def nvidia_model() -> str:
+    return parse_nvidia_model(nvidia_gpu_name())
+
+
+def machine_model() -> str:
+    """本机加速卡型号。昇腾优先于英伟达；都没有时返回空。"""
+    if _has_npu() and not _nvidia_arch():
+        return ascend_model()
+    nvidia = nvidia_model()
+    if nvidia:
+        return nvidia
+    if _has_npu():
+        return ascend_model()
+    return ""
+
+
 def _device_tree_chip() -> str:
     model = Path("/proc/device-tree/model")
     if not model.is_file():

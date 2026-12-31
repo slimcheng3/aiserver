@@ -304,6 +304,7 @@ async def add_runtime(
     serve: UploadFile = File(...),
     requirements: UploadFile = File(None),
     baseImage: str = Form(""),
+    hardwareModels: str = Form(""),
 ) -> dict:
     try:
         serve_source = (await serve.read()).decode("utf-8")
@@ -315,7 +316,17 @@ async def add_runtime(
     chunks = models.replace("，", ",").replace("\r", "\n").replace("\n", ",")
     model_ids = [item.strip() for item in chunks.split(",") if item.strip()]
     quants = [item.strip() for item in weightQuants.split(",") if item.strip()]
-    return create_user_runtime(name, model_ids, quants, serve_source, requirement_text, baseImage)
+    chips = hardwareModels.replace("，", ",").replace("\r", "\n").replace("\n", ",")
+    chip_ids = [item.strip() for item in chips.split(",") if item.strip()]
+    return create_user_runtime(
+        name,
+        model_ids,
+        quants,
+        serve_source,
+        requirement_text,
+        baseImage,
+        chip_ids if hardwareModels.strip() else None,
+    )
 
 
 @app.post("/api/bases")

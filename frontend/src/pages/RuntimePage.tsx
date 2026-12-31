@@ -179,7 +179,14 @@ export function RuntimePage({ focus }: { focus: string | null }) {
 }
 
 function ServicePanel({ service, onStop }: { service: Deployment; onStop: () => void }) {
-  const health = service.endpoint ? `${service.endpoint}${service.protocol === "websocket" ? "" : "/health"}` : "还没有映射端口";
+  const mapped = service.hostPort
+    ? `${service.protocol === "websocket" ? "ws" : "http"}://127.0.0.1:${service.hostPort}`
+    : "";
+  const health = service.endpoint
+    ? `${service.endpoint}${service.protocol === "websocket" ? "" : "/health"}`
+    : service.status === "failed"
+      ? "容器已退出，服务没有起来"
+      : "还没有映射端口";
   return (
     <section className="section">
       <div className="slot-head">
@@ -200,7 +207,7 @@ function ServicePanel({ service, onStop }: { service: Deployment; onStop: () => 
       <dl className="call-list">
         <div>
           <dt>调用入口</dt>
-          <dd className="mono">{service.endpoint ?? "还没有映射端口"}</dd>
+          <dd className="mono">{service.endpoint ?? (mapped || "还没有映射端口")}</dd>
         </div>
         <div>
           <dt>健康检查</dt>

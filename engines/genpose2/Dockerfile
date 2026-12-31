@@ -47,7 +47,7 @@ COPY upstream /opt/genpose2
 COPY torch-hub /opt/torch-hub/hub
 
 WORKDIR /opt/engine
-COPY --from=common runtime_loader.py /opt/engine/runtime_loader.py
+COPY common/runtime_loader.py /opt/engine/runtime_loader.py
 COPY serve.py /opt/engine/serve.py
 
 EXPOSE 8081

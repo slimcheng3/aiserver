@@ -25,5 +25,26 @@ elif [[ -d /usr/local/Ascend/nnrt/latest ]]; then
   export ASCEND_AICPU_PATH=/usr/local/Ascend/nnrt/latest
 fi
 
+# Driver userspace lives in driver/lib64 as well as lib64/driver. AICPU looks
+# up libaicpu_scheduler.so on LD_LIBRARY_PATH, not only under /usr/lib64.
+driver_lib64=/usr/local/Ascend/driver/lib64
+if [[ -d "$driver_lib64" ]]; then
+  export LD_LIBRARY_PATH="${driver_lib64}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+# Half-installed host drivers can miss userspace libs such as
+# libascend_drvupgrade.so. Deploy mounts recovered copies here.
+if [[ -d /opt/ascend-recovery ]]; then
+  export LD_LIBRARY_PATH="/opt/ascend-recovery${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+
+# CANN 8.3 finds tikcpp headers from dirname(bisheng)/../../tikcpp.
+# set_env puts latest/bin first; that symlink makes the lookup miss
+# kernel_operator.h and AddLayerNorm JIT compile fails.
+compiler_bin=/usr/local/Ascend/ascend-toolkit/latest/compiler/ccec_compiler/bin
+if [[ -x "$compiler_bin/bisheng" ]]; then
+  export PATH="${compiler_bin}:${PATH}"
+  export BISHENG_REAL_PATH="${compiler_bin}/bisheng"
+fi
+
 cd /opt/engine
 exec "$@"

@@ -1,12 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { flow, protocolLabel, sourceLabel } from "../format";
-import type { EngineForm, ModelDef, RuntimeInfo, WeightAsset } from "../types";
+import { matchesMachine } from "../hardware";
+import type { EngineForm, EnvironmentInfo, ModelDef, RuntimeInfo, WeightAsset } from "../types";
 
 type RuntimeChoice = RuntimeInfo;
 
-function choicesFor(model: ModelDef, runtimes: RuntimeInfo[]): RuntimeChoice[] {
-  return runtimes.filter((runtime) => runtime.kind !== "base" && runtime.models.includes(model.id));
+function choicesFor(model: ModelDef, runtimes: RuntimeInfo[], env: EnvironmentInfo | null): RuntimeChoice[] {
+  return runtimes.filter(
+    (runtime) => runtime.kind !== "base" && runtime.models.includes(model.id) && matchesMachine(runtime, env),
+  );
 }
 
 const LOCKED_FLAGS = new Set(["--model", "--host", "--port"]);
@@ -84,6 +87,7 @@ function envFromRows(rows: { key: string; value: string }[]): Record<string, str
 export function NewPackagePage({ initialModel }: { initialModel: string | null }) {
   const [models, setModels] = useState<ModelDef[]>([]);
   const [runtimes, setRuntimes] = useState<RuntimeInfo[]>([]);
+  const [env, setEnv] = useState<EnvironmentInfo | null>(null);
   const [assets, setAssets] = useState<WeightAsset[]>([]);
   const [modelId, setModelId] = useState<string | null>(null);
   const [name, setName] = useState("");
@@ -93,16 +97,19 @@ export function NewPackagePage({ initialModel }: { initialModel: string | null }
   const [engine, setEngine] = useState<EngineForm | null>(null);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  const [loaded, setLoaded] = useState(false);
   const appliedModel = useRef<string | null>(null);
 
   useEffect(() => {
-    Promise.all([api.models(), api.runtimes(), api.weights()])
-      .then(([modelList, runtimeList, weightList]) => {
+    Promise.all([api.models(), api.runtimes(), api.weights(), api.environment()])
+      .then(([modelList, runtimeList, weightList, environment]) => {
         setModels(modelList);
         setRuntimes(runtimeList);
         setAssets(weightList);
+        setEnv(environment);
       })
-      .catch((reason: Error) => setError(reason.message));
+      .catch((reason: Error) => setError(reason.message))
+      .finally(() => setLoaded(true));
   }, []);
 
   useEffect(() => {
@@ -115,16 +122,16 @@ export function NewPackagePage({ initialModel }: { initialModel: string | null }
     if (!modelId || appliedModel.current === modelId) return;
     const selected = models.find((item) => item.id === modelId);
     if (!selected) return;
-    const options = choicesFor(selected, runtimes);
+    const options = choicesFor(selected, runtimes, env);
     if (options.length === 0) return;
     appliedModel.current = modelId;
     setEngine(engineFromRuntime(selected, options[0]));
     setBindings({});
     setQuants(defaultQuants(selected, options[0]));
-  }, [modelId, models, runtimes]);
+  }, [modelId, models, runtimes, env]);
 
   const model = models.find((item) => item.id === modelId) ?? null;
-  const runtimeOptions = model ? choicesFor(model, runtimes) : [];
+  const runtimeOptions = model ? choicesFor(model, runtimes, env) : [];
   const runtime = runtimeOptions.find((item) => item.image === engine?.image) ?? runtimeOptions[0] ?? null;
 
   useEffect(() => {
@@ -199,7 +206,42 @@ export function NewPackagePage({ initialModel }: { initialModel: string | null }
     }
   }
 
-  if (!model || !engine || !runtime) {
+  if (!loaded || !model) {
+    return (
+      <div className="page">
+        <p className="muted">{error || "正在读取模型目录…"}</p>
+      </div>
+    );
+  }
+
+  if (runtimeOptions.length === 0) {
+    return (
+      <div className="page">
+        <p className="page-kicker">把模型和参数收成一份清单</p>
+        <h1 className="page-title">装配 {model.displayName}</h1>
+        {error && <p className="error">{error}</p>}
+        <section className="section">
+          <h2 className="section-title">模型</h2>
+          <div className="choice-row">
+            {models.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                className={item.id === model.id ? "choice on" : "choice"}
+                onClick={() => setModelId(item.id)}
+              >
+                <span>{item.displayName}</span>
+                <small>{item.task}</small>
+              </button>
+            ))}
+          </div>
+        </section>
+        <p className="empty">这台机器上没有能装配 {model.displayName} 的运行时。</p>
+      </div>
+    );
+  }
+
+  if (!engine || !runtime) {
     return (
       <div className="page">
         <p className="muted">{error || "正在读取模型目录…"}</p>

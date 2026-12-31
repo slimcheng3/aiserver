@@ -4,7 +4,7 @@
 set -euo pipefail
 image=${1:-local/flashrt-engine:latest}
 devices=()
-for d in /dev/davinci0 /dev/davinci_manager /dev/svm0 /dev/hisi_hdc /dev/ascend_manager; do
+for d in /dev/davinci0 /dev/davinci_manager /dev/svm0 /dev/hisi_hdc /dev/ascend_manager /dev/upgrade; do
   [[ -e "$d" ]] && devices+=(--device "$d")
 done
 if [[ ${#devices[@]} -eq 0 ]]; then

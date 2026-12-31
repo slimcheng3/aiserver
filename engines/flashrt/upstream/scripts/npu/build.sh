@@ -100,6 +100,7 @@ if [[ "$npu_enable_pi05" == "ON" ]]; then
      -I"$npu_toolkit_root/compiler/tikcpp/tikcfw/impl" \
      -I"$npu_toolkit_root/compiler/tikcpp/tikcfw/interface" -I"$npu_toolkit_root/include" \
      -I"$npu_repo_root/csrc/npu" \
+     -L"$npu_arch_root/lib64" -lruntime -ldl \
      -o "$npu_output_dir/libflashrt_npu.so" "$npu_repo_root/csrc/npu/dispatch_910b.cpp"
     npu_tiling_object="$(mktemp "$npu_output_dir/gu_tiling.XXXXXX.o")"
     trap 'rm -f "$npu_tiling_object"' EXIT
@@ -196,6 +197,7 @@ if [[ "$npu_enable_groot_n17" == "ON" ]]; then
      -I"$npu_toolkit_root/compiler/tikcpp/tikcfw" \
      -I"$npu_toolkit_root/compiler/tikcpp/tikcfw/impl" \
      -I"$npu_toolkit_root/compiler/tikcpp/tikcfw/interface" -I"$npu_toolkit_root/include" \
+     -L"$npu_arch_root/lib64" -lruntime -ldl \
      -o "$npu_output_dir/libflashrt_npu_groot_n17_dit_norm.so" \
      "$npu_repo_root/csrc/npu/kernels/groot_n17/dit_norm_910b.cpp"
     # The evaluation transform's resize is vector only and belongs to the image
@@ -208,6 +210,7 @@ if [[ "$npu_enable_groot_n17" == "ON" ]]; then
      -I"$npu_toolkit_root/compiler/tikcpp/tikcfw" \
      -I"$npu_toolkit_root/compiler/tikcpp/tikcfw/impl" \
      -I"$npu_toolkit_root/compiler/tikcpp/tikcfw/interface" -I"$npu_toolkit_root/include" \
+     -L"$npu_arch_root/lib64" -lruntime -ldl \
      -o "$npu_output_dir/libflashrt_npu_groot_n17_image.so" \
      "$npu_repo_root/csrc/npu/kernels/groot_n17/area_resize_910b.cpp"
     # The DiT attention kernel is a second mixed unit: same reason as above, it

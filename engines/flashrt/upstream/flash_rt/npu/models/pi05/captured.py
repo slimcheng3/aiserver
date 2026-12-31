@@ -41,13 +41,18 @@ class _CapturedRunner:
         if wfast is not None and styles is not None:
             plen = (num_views * npu_pl.VIS_TOKENS_PER_VIEW + lang_len)
             if paged_attention:
+                import os
                 from .attention import (PagedDecoderAttention, TransposedDecoderAttention,
                                         transposed_attention_enabled)
                 # The transposed cache rides on the INT8 decoder's rotary, which
                 # is the only producer that writes the NZ value block. The BF16
                 # arm keeps the vendor operator and the row-major cache, so it
                 # stays a control of the shipped path rather than a variant.
-                if decoder_int8 is not None and transposed_attention_enabled():
+                # 310P IncreFlashAttention rejects head dim 256, so the decoder
+                # stays on prompt flash attention over the row-major cache.
+                if "310P" in os.environ.get("ASCEND_SOC_VERSION", ""):
+                    self.attention_kernel = None
+                elif decoder_int8 is not None and transposed_attention_enabled():
                     self.attention_kernel = TransposedDecoderAttention.create(plen, chunk)
                 else:
                     self.attention_kernel = PagedDecoderAttention.create(plen + chunk, chunk)
@@ -144,12 +149,18 @@ class _CapturedRunner:
                 out = npu_pl._decoder_step(act, cache, self.conds[s], self.wb,
                                            plen, self.chunk)
             if self.euler_kernel is not None:
+                import os
                 import torch_npu
                 # F.linear with this mixed bias dtype returns the native
                 # BF16 biased result promoted to FP32. Keep that conversion
                 # inside the update kernel; multiply and subtract remain FP32.
-                v = torch_npu.npu_linear(out, self.wb["action_out_proj.weight"],
-                                        self.wb["action_out_proj.bias"])
+                # 310P npu_linear inserts a BF16 TransData that this chip cannot run.
+                if "310P" in os.environ.get("ASCEND_SOC_VERSION", ""):
+                    v = F.linear(out, self.wb["action_out_proj.weight"],
+                                 self.wb["action_out_proj.bias"]).to(torch.bfloat16)
+                else:
+                    v = torch_npu.npu_linear(out, self.wb["action_out_proj.weight"],
+                                            self.wb["action_out_proj.bias"])
                 x_t = self.euler_kernel(x_t, v, 1.0 / self.num_steps)
             else:
                 v = F.linear(out, self.wb["action_out_proj.weight"],
@@ -161,6 +172,14 @@ class _CapturedRunner:
                              * self.action_range + self.action_low)
 
     def capture(self):
+        import os
+        # 310P graph capture returns 207000 when the host driver and firmware
+        # packages do not match. Eager replay still runs the warmed model.
+        if "310P" in os.environ.get("ASCEND_SOC_VERSION", ""):
+            self._run()
+            torch.npu.synchronize()
+            self._graph = "eager"
+            return
         from flash_rt.npu.core.npu_graph import NpuGraph
         # warm-up replays so aclnn workspace/layouts are stable before capture
         for _ in range(3):
@@ -200,13 +219,21 @@ class _CapturedRunner:
                          (self.robot.data_ptr(), self.host_robot)])
 
     def replay(self):
+        if self._graph == "eager":
+            self._run()
+            return
         self._graph.replay()
 
     def fill(self, imgs_norm: torch.Tensor, noise: Optional[torch.Tensor]):
         """imgs_norm (num_views,3,224,224) on npu; noise (chunk,32) npu or None."""
         self.imgs.copy_(imgs_norm)
         if noise is None:
-            self.noise.normal_()
+            import os
+            # 310P AICPU StatelessRandomNormalV2 raises 0x2a, so sample on CPU.
+            if "310P" in os.environ.get("ASCEND_SOC_VERSION", ""):
+                self.noise.copy_(torch.randn(self.noise.shape, dtype=torch.float32))
+            else:
+                self.noise.normal_()
         else:
             self.noise.copy_(noise)
         torch.npu.synchronize()

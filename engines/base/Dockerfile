@@ -19,7 +19,7 @@ RUN python -m pip install --no-cache-dir --break-system-packages \
         torch==2.10.0 torchvision --index-url https://download.pytorch.org/whl/cu128
 
 WORKDIR /opt/engine
-COPY --from=common runtime_loader.py /opt/engine/runtime_loader.py
+COPY common/runtime_loader.py /opt/engine/runtime_loader.py
 COPY serve.py /opt/engine/serve.py
 
 EXPOSE 8080

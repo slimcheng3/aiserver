@@ -33,6 +33,7 @@ class EngineSpec(BaseModel):
     models: list[str] = Field(default_factory=list)
     weightQuants: list[QuantType] = Field(default_factory=list)
     hardware: str = "nvidia"
+    hardwareModels: list[str] = Field(default_factory=list)
 
     @field_validator("weightsPath")
     @classmethod
@@ -50,6 +51,22 @@ class EngineSpec(BaseModel):
         if value not in {"nvidia", "ascend", "auto"}:
             raise ValueError("hardware 只能是 nvidia、ascend 或 auto")
         return value
+
+    @field_validator("hardwareModels", mode="before")
+    @classmethod
+    def hardware_models_ok(cls, value: list[str] | None) -> list[str]:
+        if not value:
+            return []
+        cleaned: list[str] = []
+        for item in value:
+            token = str(item).strip()
+            if not token:
+                continue
+            if len(token) > 32:
+                raise ValueError("硬件型号不要超过 32 个字符")
+            if token not in cleaned:
+                cleaned.append(token)
+        return cleaned
 
 
 class ResourceSpec(BaseModel):

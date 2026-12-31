@@ -25,7 +25,7 @@ COPY upstream /opt/sam3
 RUN python -m pip install --no-cache-dir --break-system-packages /opt/sam3
 
 WORKDIR /opt/engine
-COPY --from=common runtime_loader.py /opt/engine/runtime_loader.py
+COPY common/runtime_loader.py /opt/engine/runtime_loader.py
 COPY serve.py /opt/engine/serve.py
 
 EXPOSE 8080

@@ -131,6 +131,9 @@ export interface RuntimeInfo {
   image: string;
   kind: "builtin" | "user" | "base";
   hardware: "nvidia" | "ascend";
+  hardwareModels: string[];
+  catalogHardware?: "nvidia" | "ascend" | "auto";
+  catalogHardwareModels?: string[];
   codeRef: string;
   command: string[];
   port: number;
@@ -194,6 +197,7 @@ export interface EnvironmentInfo {
   nvidia: { ok: boolean; detail: string };
   ascend: { ok: boolean; detail: string };
   device: "cuda" | "ascend" | "none";
+  deviceModel: string;
   images: Record<string, boolean>;
 }
 

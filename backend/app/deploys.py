@@ -29,10 +29,21 @@ _ASCEND_DEVICES = (
     "/dev/svm0",
     "/dev/hisi_hdc",
     "/dev/ascend_manager",
+    # AICPU OPP verification opens this node. Without it the container reports
+    # E30006 even when the toolkit packages themselves are present.
+    "/dev/upgrade",
 )
 _ASCEND_DRIVER = Path("/usr/local/Ascend/driver")
 _ASCEND_ADDONS = Path("/usr/local/Ascend/add-ons")
 _ASCEND_NNRT = Path("/usr/local/Ascend/nnrt")
+_ASCEND_HOST_FILES = (
+    Path("/etc/hdcBasic.cfg"),
+    Path("/etc/ascend_install.info"),
+)
+_ASCEND_HAL_CANDIDATES = (
+    _ASCEND_DRIVER / "lib64" / "driver" / "libascend_hal.so",
+    _ASCEND_DRIVER / "lib64" / "libascend_hal.so",
+)
 
 
 def _dir() -> Path:
@@ -201,6 +212,42 @@ def _docker_path(path: Path) -> str:
     return path.resolve().as_posix()
 
 
+def _flashrt_npu_loader_mounts() -> list[tuple[str, str]]:
+    """Overlay the NPU kernel loaders so libruntime symbols stay visible.
+
+    The shipped vector library leaves rtFunctionRegister undefined. torch_npu
+    loads libruntime with RTLD_LOCAL, so the unpatched image fails at CDLL.
+    """
+    root = repo_root() / "engines" / "flashrt" / "upstream" / "flash_rt" / "npu" / "core"
+    names = ("native_kernels.py", "gu_int8.py", "decode_attention.py", "decoder_int8.py", "linear.py")
+    mounts: list[tuple[str, str]] = []
+    for name in names:
+        path = root / name
+        if path.is_file():
+            mounts.append((_docker_path(path), f"/opt/flashrt/flash_rt/npu/core/{name}"))
+    return mounts
+
+
+def _flashrt_npu_model_mounts() -> list[tuple[str, str]]:
+    """Overlay Pi0.5 model code that 310P CANN cannot run as shipped."""
+    root = repo_root() / "engines" / "flashrt" / "upstream" / "flash_rt" / "npu" / "models" / "pi05"
+    names = ("fast.py", "quantization.py", "attention.py", "captured.py")
+    mounts: list[tuple[str, str]] = []
+    for name in names:
+        path = root / name
+        if path.is_file():
+            mounts.append((_docker_path(path), f"/opt/flashrt/flash_rt/npu/models/pi05/{name}"))
+    return mounts
+
+
+def _flashrt_tokenizer_mount() -> list[tuple[str, str]]:
+    """The NPU image was built without the PaliGemma tokenizer file."""
+    path = repo_root() / "engines" / "flashrt" / "paligemma_tokenizer.model"
+    if not path.is_file():
+        return []
+    return [(_docker_path(path), "/root/.cache/flash_rt/paligemma_tokenizer.model")]
+
+
 def _weight_dtype(path: Path) -> str | None:
     name = path.name.lower()
     for quant in ("fp16", "bf16", "int8"):
@@ -209,12 +256,49 @@ def _weight_dtype(path: Path) -> str | None:
     return None
 
 
+def _ascend_hal() -> Path | None:
+    for path in _ASCEND_HAL_CANDIDATES:
+        if path.is_file():
+            return path
+    return None
+
+
+def _ascend_recovery_dir() -> Path | None:
+    folder = data_root() / "ascend-recovery"
+    if (folder / "libascend_hal.so").is_file():
+        return folder
+    return None
+
+
+def _ascend_recovery_mounts() -> list[str]:
+    """Expose recovered userspace libs without rewriting a read-only driver mount."""
+    recovery = _ascend_recovery_dir()
+    if recovery is None:
+        return []
+    args = ["-v", f"{recovery.resolve().as_posix()}:/opt/ascend-recovery:ro"]
+    entry = repo_root() / "engines" / "flashrt" / "entrypoint-npu.sh"
+    if entry.is_file():
+        args.extend(["-v", f"{entry.resolve().as_posix()}:/opt/engine/entrypoint-npu.sh:ro"])
+    return args
+
+
 def _ascend_host_notes() -> list[str]:
     """部署前快速检查昇腾宿主机是否可用，只写日志不硬拦（设备节点仍可能存在）。"""
     notes: list[str] = []
     if not Path("/dev/davinci0").exists():
         notes.append("警告：本机没有 /dev/davinci0，昇腾容器很可能起不来")
         return notes
+    if _ascend_hal() is None:
+        if _ascend_recovery_dir() is not None:
+            notes.append("警告：宿主机驱动目录缺少 libascend_hal.so，将改用 data/ascend-recovery 里捞回的用户态库")
+        else:
+            notes.append("警告：宿主机缺少 libascend_hal.so，torch_npu 会导入失败。请用板卡原厂驱动包恢复，见 engines/flashrt/NPU_310P.md")
+    upgrade_lib = _ASCEND_DRIVER / "lib64" / "driver" / "libascend_drvupgrade.so"
+    if not upgrade_lib.is_file():
+        if _ascend_recovery_dir() is not None and (_ascend_recovery_dir() / "libascend_drvupgrade.so").is_file():
+            notes.append("警告：宿主机缺少 libascend_drvupgrade.so，将改用 data/ascend-recovery 里捞回的用户态库")
+        else:
+            notes.append("警告：宿主机缺少 libascend_drvupgrade.so，AICPU OPP 校验会失败（E30006）")
     if shutil.which("npu-smi") is None:
         notes.append("警告：本机没有 npu-smi")
         return notes
@@ -264,14 +348,28 @@ def _accelerator_args(count: int) -> list[str]:
     for device in _ASCEND_DEVICES:
         if Path(device).exists():
             args.extend(["--device", device])
-    if _ASCEND_DRIVER.is_dir():
+    if _ascend_hal() is not None and _ASCEND_DRIVER.is_dir():
         args.extend(["-v", f"{_ASCEND_DRIVER.resolve().as_posix()}:/usr/local/Ascend/driver:ro"])
+        args.extend(_ascend_recovery_mounts())
+    elif _ascend_recovery_dir() is not None:
+        recovery = _ascend_recovery_dir()
+        assert recovery is not None
+        args.extend(["-v", f"{recovery.resolve().as_posix()}:/usr/local/Ascend/driver/lib64/driver:ro"])
+        args.extend(["-v", f"{recovery.resolve().as_posix()}:/usr/local/Ascend/driver/lib64/common:ro"])
+    elif _ASCEND_DRIVER.is_dir():
+        args.extend(["-v", f"{_ASCEND_DRIVER.resolve().as_posix()}:/usr/local/Ascend/driver:ro"])
+        args.extend(_ascend_recovery_mounts())
     if _ASCEND_ADDONS.is_dir():
         args.extend(["-v", f"{_ASCEND_ADDONS.resolve().as_posix()}:/usr/local/Ascend/add-ons:ro"])
     # 挂载宿主机 nnrt 作后备；AICPU 路径由 entrypoint 优先选容器 toolkit
     # （与镜像 CANN 主线一致）。仅当显式需要 host OPP 时再设 ASCEND_AICPU_PATH。
     if _ASCEND_NNRT.is_dir():
         args.extend(["-v", f"{_ASCEND_NNRT.resolve().as_posix()}:/usr/local/Ascend/nnrt:ro"])
+    # HDC reads /etc/hdcBasic.cfg. Without it the container falls back to PCIe
+    # and retries "set service level failed" while the NPU never comes up.
+    for path in _ASCEND_HOST_FILES:
+        if path.is_file():
+            args.extend(["-v", f"{path.as_posix()}:{path.as_posix()}:ro"])
     forced_aicpu = os.environ.get("AISERVER_ASCEND_AICPU_PATH", "").strip()
     if forced_aicpu:
         args.extend(["-e", f"ASCEND_AICPU_PATH={forced_aicpu}"])
@@ -363,6 +461,11 @@ def deploy(package_id: str, host_port: int | None = None) -> dict:
             record["logs"].append(f"权重是 {dtype}，加载后按这个精度放进显存")
     if pipeline:
         record["logs"].append(f"权重旁有 pipeline.py，容器里优先使用它：{pipeline}")
+    if "flashrt" in str(engine.get("image") or ""):
+        mounts.extend(_flashrt_tokenizer_mount())
+    if machine_hardware() == "ascend" and "flashrt" in str(engine.get("image") or ""):
+        mounts.extend(_flashrt_npu_loader_mounts())
+        mounts.extend(_flashrt_npu_model_mounts())
     args = _run_args(record, mounts, container_weights, list(engine.get("command") or []))
     record["command"] = ["docker", *args]
     docker_cli.run(["rm", "-f", record["container"]])
@@ -420,12 +523,22 @@ def _request(method: str, url: str, payload: dict | None, timeout: float) -> tup
         raise HTTPException(status_code=502, detail="容器返回的不是 JSON") from exc
 
 
+def _http_base(endpoint: str) -> str:
+    """Health checks use HTTP even when the inference entry is a WebSocket."""
+    if endpoint.startswith("ws://"):
+        return "http://" + endpoint[len("ws://"):]
+    if endpoint.startswith("wss://"):
+        return "https://" + endpoint[len("wss://"):]
+    return endpoint
+
+
 def probe(package_id: str) -> dict:
     record = _live(package_id)
     path = str(record.get("healthPath") or "/health")
     if not path.startswith("/"):
         path = "/" + path
-    _status, body = _request("GET", f"{str(record['endpoint']).rstrip('/')}{path}", None, 10)
+    base = _http_base(str(record["endpoint"]).rstrip("/"))
+    _status, body = _request("GET", f"{base}{path}", None, 10)
     return {"ok": True, "endpoint": record["endpoint"], "body": body}
 
 

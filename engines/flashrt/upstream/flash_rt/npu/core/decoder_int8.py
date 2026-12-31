@@ -48,11 +48,12 @@ class DecoderGemmLibrary:
         path = os.environ.get("FLASHRT_NPU_DECODER_LIBRARY")
         path = path or Path(__file__).parents[1] / "lib" / "libflashrt_npu_decoder.so"
         try:
-            self.library = C.CDLL(str(path))
+            from flash_rt.npu.core.native_kernels import load_kernel_library
+            self.library = load_kernel_library(path)
         except OSError as exc:
             raise ImportError(
                 "Build the Ascend kernels with scripts/npu/build.sh before NPU "
-                "graph construction") from exc
+                f"graph construction: {exc}") from exc
         from flash_rt.npu.core import abi
         abi.verify(self.library, "decoder GEMM")
         self.cube_cores = abi.cube_cores(self.library)

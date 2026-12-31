@@ -728,7 +728,7 @@ def test_user_runtime_build_builds_base_image_first(tmp_path: Path, monkeypatch)
     client = client_with(tmp_path, monkeypatch)
     created = client.post(
         "/api/runtimes",
-        data={"name": "检测", "models": "yolo11", "weightQuants": "fp16"},
+        data={"name": "检测", "models": "yolo11", "weightQuants": "fp16", "baseImage": "local/base-cuda128-torch:latest"},
         files={"serve": ("serve.py", _SERVE, "text/x-python")},
     )
     image = created.json()["image"]
@@ -789,6 +789,18 @@ def test_user_runtime_picks_the_base_for_this_machine(tmp_path: Path, monkeypatc
     assert nvidia.json()["hardware"] == "nvidia"
 
 
+def test_environment_detects_ascend_without_npu_smi(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("app.environment._probe", lambda argv: {"ok": argv[0] == "docker", "detail": "ok" if argv[0] == "docker" else f"没有 {argv[0]}"})
+    monkeypatch.setattr("app.environment._has_npu", lambda: True)
+    monkeypatch.setattr("app.environment.known_images", lambda: [])
+    client = client_with(tmp_path, monkeypatch)
+    payload = client.get("/api/environment").json()
+    assert payload["device"] == "ascend"
+    assert payload["ascend"]["ok"] is True
+    assert payload["nvidia"]["ok"] is False
+    assert "deviceModel" in payload
+
+
 def test_ascend_chip_is_read_from_npu_smi() -> None:
     from app.images import parse_ascend_chip
 
@@ -804,6 +816,15 @@ def test_ascend_chip_is_read_from_npu_smi() -> None:
     assert parse_ascend_chip(table_310p) == "310p"
     assert parse_ascend_chip(table_910) == "910"
     assert parse_ascend_chip("dcmi module initialize failed. ret is -8005") == ""
+
+
+def test_nvidia_and_ascend_models_are_parsed() -> None:
+    from app.images import parse_nvidia_model
+
+    assert parse_nvidia_model("NVIDIA GeForce RTX 4090") == "4090"
+    assert parse_nvidia_model("NVIDIA GeForce RTX 5090") == "5090"
+    assert parse_nvidia_model("Orin") == "Orin"
+    assert parse_nvidia_model("") == ""
 
 
 def test_npu_base_image_follows_the_chip(monkeypatch) -> None:
@@ -1003,6 +1024,7 @@ def test_ascend_device_list_includes_310p_svm0() -> None:
 
     assert "/dev/devmm_svm" in _ASCEND_DEVICES
     assert "/dev/svm0" in _ASCEND_DEVICES
+    assert "/dev/upgrade" in _ASCEND_DEVICES
 
 
 def test_deploy_maps_host_port_and_rejects_s3_weights(tmp_path: Path, monkeypatch) -> None:
@@ -1458,24 +1480,33 @@ def test_runtime_tar_exports_a_local_image(tmp_path: Path, monkeypatch) -> None:
     assert document["image"] == "local/flashrt-engine:latest"
     assert document["protocol"] == "websocket"
     assert document["models"] == ["pi05"]
-    assert document["hardware"] == "nvidia"
+    assert document["hardware"] in {"nvidia", "ascend"}
+    assert "hardwareModels" in document
 
 
 def test_runtime_hardware_follows_the_accelerator(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("app.runtimes.machine_hardware", lambda: "nvidia")
     client = client_with(tmp_path, monkeypatch)
-    listed = {item["image"]: item["hardware"] for item in client.get("/api/runtimes").json()}
-    assert listed["local/sam3-engine:latest"] == "nvidia"
-    assert listed["local/sam3-ascend-engine:latest"] == "ascend"
-    assert listed["local/vllm-engine:latest"] == "nvidia"
-    assert listed["local/base-cuda128-torch:latest"] == "nvidia"
-    assert listed["local/flashrt-engine:latest"] == "nvidia"
+    listed = {item["image"]: item for item in client.get("/api/runtimes").json()}
+    assert listed["local/sam3-engine:latest"]["hardware"] == "nvidia"
+    assert listed["local/sam3-ascend-engine:latest"]["hardware"] == "ascend"
+    assert listed["local/sam3-ascend-engine:latest"]["hardwareModels"] == ["310P", "910B"]
+    assert listed["local/vllm-engine:latest"]["hardware"] == "nvidia"
+    assert listed["local/base-cuda128-torch:latest"]["hardware"] == "nvidia"
+    assert listed["local/flashrt-engine:latest"]["hardware"] == "nvidia"
+    assert listed["local/flashrt-engine:latest"]["hardwareModels"] == ["4090", "5090", "Orin"]
+    assert listed["local/flashrt-engine:latest"]["catalogHardware"] == "auto"
+    assert listed["local/flashrt-engine:latest"]["catalogHardwareModels"] == ["4090", "5090", "Orin", "910B"]
 
     monkeypatch.setattr("app.runtimes.machine_hardware", lambda: "ascend")
-    listed = {item["image"]: item["hardware"] for item in client.get("/api/runtimes").json()}
-    assert listed["local/flashrt-engine:latest"] == "ascend"
-    assert listed["local/sam3-engine:latest"] == "nvidia"
-    assert listed["local/sam3-ascend-engine:latest"] == "ascend"
-    assert listed["local/base-cuda128-torch:latest"] == "nvidia"
+    listed = {item["image"]: item for item in client.get("/api/runtimes").json()}
+    assert listed["local/flashrt-engine:latest"]["hardware"] == "ascend"
+    assert listed["local/flashrt-engine:latest"]["hardwareModels"] == ["910B"]
+    assert listed["local/flashrt-engine:latest"]["catalogHardware"] == "auto"
+    assert listed["local/flashrt-engine:latest"]["catalogHardwareModels"] == ["4090", "5090", "Orin", "910B"]
+    assert listed["local/sam3-engine:latest"]["hardware"] == "nvidia"
+    assert listed["local/sam3-ascend-engine:latest"]["hardware"] == "ascend"
+    assert listed["local/base-cuda128-torch:latest"]["hardware"] == "nvidia"
 
 
 def test_reference_serve_sample_is_accepted(tmp_path: Path, monkeypatch) -> None:

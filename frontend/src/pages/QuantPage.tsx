@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
 import { sourceLabel } from "../format";
+import { matchesMachine } from "../hardware";
 import type { EnvironmentInfo, ModelDef, QuantJob, QuantType, RuntimeInfo, WeightAsset } from "../types";
 
 const OFFLINE: Record<string, { quants: QuantType[]; kind: "file" | "directory" }> = {
@@ -13,7 +14,7 @@ export function QuantPage() {
   const [runtimes, setRuntimes] = useState<RuntimeInfo[]>([]);
   const [assets, setAssets] = useState<WeightAsset[]>([]);
   const [jobs, setJobs] = useState<QuantJob[]>([]);
-  const [device, setDevice] = useState<EnvironmentInfo["device"] | undefined>(undefined);
+  const [env, setEnv] = useState<EnvironmentInfo | null>(null);
   const [runtimeImage, setRuntimeImage] = useState("");
   const [assetId, setAssetId] = useState("");
   const [quant, setQuant] = useState<QuantType | "">("");
@@ -34,9 +35,9 @@ export function QuantPage() {
         setModels(modelList);
         setRuntimes(runtimeList);
         setAssets(weightList);
-        setDevice(environment.device);
+        setEnv(environment);
         applyJobs(jobList);
-        const capable = runtimeList.filter((runtime) => canQuantize(runtime, environment.device));
+        const capable = runtimeList.filter((runtime) => canQuantize(runtime, environment));
         setRuntimeImage((current) => current || capable[0]?.image || "");
         setLoaded(true);
       })
@@ -46,7 +47,7 @@ export function QuantPage() {
       });
   }, []);
 
-  const capable = runtimes.filter((runtime) => canQuantize(runtime, device));
+  const capable = runtimes.filter((runtime) => canQuantize(runtime, env));
   const runtime = capable.find((item) => item.image === runtimeImage) ?? capable[0] ?? null;
   const profile = runtime ? OFFLINE[runtime.image] : undefined;
   const options = profile?.quants ?? [];
@@ -272,11 +273,9 @@ function quantHint(quant: string): string {
   return `当前写出 fp8 目录。只看权重，不用校准文本。${load}`;
 }
 
-function canQuantize(runtime: RuntimeInfo, device: EnvironmentInfo["device"] | undefined): boolean {
+function canQuantize(runtime: RuntimeInfo, env: EnvironmentInfo | null): boolean {
   if (runtime.kind === "base" || !OFFLINE[runtime.image]) return false;
-  if (device === "ascend") return runtime.hardware === "ascend";
-  if (device === "cuda") return runtime.hardware === "nvidia";
-  return true;
+  return matchesMachine(runtime, env);
 }
 
 function runtimeLabel(runtime: RuntimeInfo, models: ModelDef[]): string {

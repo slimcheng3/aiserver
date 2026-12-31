@@ -52,6 +52,7 @@ RUN bash -lc 'test -f /usr/local/Ascend/ascend-toolkit/set_env.sh && . /usr/loca
     && python3 -m pip install --no-cache-dir --no-build-isolation -e .'
 
 WORKDIR /opt/engine
+COPY paligemma_tokenizer.model /root/.cache/flash_rt/paligemma_tokenizer.model
 COPY common/runtime_loader.py /opt/engine/runtime_loader.py
 COPY serve.py /opt/engine/serve.py
 COPY entrypoint-npu.sh /opt/engine/entrypoint-npu.sh

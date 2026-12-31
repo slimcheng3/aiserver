@@ -13,7 +13,7 @@ import os
 
 import torch
 import torch.nn.functional as F
-from flash_rt.npu.core.linear import NzBf16Weight, linear
+from flash_rt.npu.core.linear import NzBf16Weight, cann_attention_inputs, cann_geglu, linear
 
 from flash_rt.npu.models.pi05.pipeline import (
     DEC_L, DEC_D, DEC_HD, DEC_NH, DEC_NKV, _DP, _TOP_EXP_NORM,
@@ -259,7 +259,7 @@ def encoder_pass_fast(prefix_emb: torch.Tensor, wf: dict):
         xn = rms_norm(x, wf[f"{p}.post_attention_layernorm.weight"])
         gu = linear(xn, wf[f"{p}.gu.weight"])
         import torch_npu
-        hidden = torch_npu.npu_geglu(gu, dim=-1, approximate=1, activate_left=True)[0]
+        hidden = cann_geglu(gu)
         d = linear(hidden, wf[f"{p}.mlp.down_proj.weight"])
         x = x + d
         cache.append((k_rot.contiguous(), v.contiguous()))
@@ -399,7 +399,7 @@ def decoder_step_fast(x_t, enc_cache, wf, style_attn, style_mlp, style_top,
         x_mod, gate_f = _ada(x, style_mlp[i])
         gu = linear(x_mod, wf[f"{p}.gu.weight"])
         import torch_npu
-        hidden = torch_npu.npu_geglu(gu, dim=-1, approximate=1, activate_left=True)[0]
+        hidden = cann_geglu(gu)
         d = linear(hidden, wf[f"{p}.mlp.down_proj.weight"])
         x = x + d * gate_f
     x_final, _ = _ada(x, style_top)
@@ -503,7 +503,7 @@ def decoder_step_fast_nocat(x_t, kbufs, vbufs, wf, style_attn, style_mlp,
             x_mod, gate_f = _ada_opt(x, style_mlp[i])
         gu = linear(x_mod, wf[f"{p}.gu.weight"])
         import torch_npu
-        hidden = torch_npu.npu_geglu(gu, dim=-1, approximate=1, activate_left=True)[0]
+        hidden = cann_geglu(gu)
         d = linear(hidden, wf[f"{p}.mlp.down_proj.weight"])
         if ada_kernel is not None:
             pending, pending_gate = d, gate_f
@@ -547,12 +547,15 @@ def attention_flash(q, k, v, nh: int, nkv: int) -> torch.Tensor:
     (Sq, nh*hd), ``k``/``v`` are (Skv, nkv*hd). Scale is 1/sqrt(hd)."""
     import torch_npu
     hd = q.shape[-1] // nh
+    q_attn, k_attn, v_attn, restore = cann_attention_inputs(q, k, v)
     out = torch_npu.npu_prompt_flash_attention(
-        q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0),
+        q_attn.unsqueeze(0), k_attn.unsqueeze(0), v_attn.unsqueeze(0),
         num_heads=nh, num_key_value_heads=nkv,
         scale_value=1.0 / math.sqrt(hd),
         pre_tokens=2147483647, next_tokens=2147483647,
         input_layout="BSH", sparse_mode=0)
+    if restore is not None:
+        out = out.to(restore)
     return out.reshape(q.shape)
 
 
@@ -599,11 +602,14 @@ def vision_tower_opt(images: torch.Tensor, w: dict, zeros: torch.Tensor, patch_t
                      w[f"{vp}.encoder.layers.{i}.self_attn.k_proj.bias"])
         v = linear(xn, w[f"{vp}.encoder.layers.{i}.self_attn.v_proj.weight"],
                      w[f"{vp}.encoder.layers.{i}.self_attn.v_proj.bias"])
+        q_attn, k_attn, v_attn, restore = cann_attention_inputs(
+            q.to(torch.bfloat16), k.to(torch.bfloat16), v.to(torch.bfloat16))
         o = torch_npu.npu_prompt_flash_attention(
-            q.to(torch.bfloat16), k.to(torch.bfloat16), v.to(torch.bfloat16),
+            q_attn, k_attn, v_attn,
             num_heads=16, num_key_value_heads=16, scale_value=72 ** -0.5,
             input_layout="BSH", pre_tokens=2147483647, next_tokens=2147483647,
-            sparse_mode=0).to(q.dtype)
+            sparse_mode=0)
+        o = o.to(restore or q.dtype)
         o = linear(o, w[f"{vp}.encoder.layers.{i}.self_attn.out_proj.weight"],
                      w[f"{vp}.encoder.layers.{i}.self_attn.out_proj.bias"])
         x = x + o

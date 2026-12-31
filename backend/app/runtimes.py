@@ -108,6 +108,48 @@ def machine_hardware() -> str:
     return "ascend" if backend == "npu" else "nvidia"
 
 
+def machine_model() -> str:
+    from app.images import machine_model as detect_model
+
+    return detect_model()
+
+
+_ASCEND_MODELS = {"310P", "910B"}
+
+
+def _models_matching_hardware(hardware: str, models: list[str]) -> list[str]:
+    if not models:
+        return []
+    if hardware == "ascend":
+        kept = [item for item in models if item in _ASCEND_MODELS]
+        return kept or models
+    kept = [item for item in models if item not in _ASCEND_MODELS]
+    return kept or models
+
+
+def _models_for_hardware(hardware: str) -> list[str]:
+    model = machine_model()
+    if not model:
+        return []
+    if hardware == "ascend":
+        return [model] if model in _ASCEND_MODELS else []
+    if hardware == "nvidia":
+        return [model] if model not in _ASCEND_MODELS else []
+    return []
+
+
+def normalize_hardware_models(raw: list[str] | tuple[str, ...] | None) -> list[str]:
+    cleaned: list[str] = []
+    for item in raw or []:
+        token = str(item).strip()
+        if not token or token in cleaned:
+            continue
+        if len(token) > 32:
+            raise HTTPException(status_code=400, detail="硬件型号不要超过 32 个字符")
+        cleaned.append(token)
+    return cleaned
+
+
 def _npu_image() -> str:
     from app.images import npu_base_image
 
@@ -135,7 +177,12 @@ def _resolve_hardware(value: str) -> str:
 
 def _stamp_hardware(record: dict) -> dict:
     stamped = dict(record)
-    stamped["hardware"] = _resolve_hardware(str(record.get("hardware") or "nvidia"))
+    catalog_hardware = str(record.get("hardware") or "nvidia")
+    catalog_models = normalize_hardware_models(record.get("hardwareModels") or [])
+    stamped["catalogHardware"] = catalog_hardware if catalog_hardware in {"nvidia", "ascend", "auto"} else "nvidia"
+    stamped["catalogHardwareModels"] = catalog_models
+    stamped["hardware"] = _resolve_hardware(catalog_hardware)
+    stamped["hardwareModels"] = _models_matching_hardware(stamped["hardware"], catalog_models)
     stamped["weightsPath"] = str(record.get("weightsPath") or "/weights/checkpoint").strip() or "/weights/checkpoint"
     return stamped
 
@@ -148,6 +195,7 @@ def _builtin(model, engine=None) -> dict:
         "image": engine.image,
         "kind": "builtin",
         "hardware": engine.hardware,
+        "hardwareModels": list(engine.hardwareModels),
         "codeRef": engine.codeRef,
         "command": list(engine.command),
         "port": engine.port,
@@ -169,6 +217,7 @@ def _builtin_base() -> dict:
         "image": BASE_IMAGE,
         "kind": "base",
         "hardware": "nvidia",
+        "hardwareModels": [],
         "codeRef": "engines/base",
         "command": ["python", "serve.py"],
         "port": 8080,
@@ -191,6 +240,7 @@ def _builtin_npu_base() -> dict:
         "image": image,
         "kind": "base",
         "hardware": "ascend",
+        "hardwareModels": _models_for_hardware("ascend"),
         "codeRef": "",
         "command": ["python", "serve.py"],
         "port": 8080,
@@ -294,6 +344,7 @@ def _save_base(name: str, image: str, note: str) -> dict:
         "image": image,
         "kind": "base",
         "hardware": machine_hardware(),
+        "hardwareModels": _models_for_hardware(machine_hardware()),
         "codeRef": "",
         "command": ["python", "serve.py"],
         "port": 8080,
@@ -405,6 +456,7 @@ def create_user_runtime(
     serve_source: str,
     requirements: str,
     base_image: str = "",
+    hardware_models: list[str] | None = None,
 ) -> dict:
     name = name.strip()
     if not name or len(name) > 80:
@@ -430,6 +482,11 @@ def create_user_runtime(
         "image": image,
         "kind": "user",
         "hardware": _resolve_hardware(str(parents[parent].get("hardware") or "nvidia")),
+        "hardwareModels": normalize_hardware_models(
+            hardware_models
+            if hardware_models is not None
+            else (parents[parent].get("hardwareModels") or _models_for_hardware(_resolve_hardware(str(parents[parent].get("hardware") or "nvidia"))))
+        ),
         "codeRef": f"runtimes/{runtime_id}",
         "command": ["python", "serve.py"],
         "port": 8080,
@@ -483,6 +540,7 @@ def runtime_document(image: str) -> dict:
             "image": runtime["image"],
             "kind": runtime["kind"],
             "hardware": runtime.get("hardware") or "nvidia",
+            "hardwareModels": list(runtime.get("hardwareModels") or []),
             "command": list(runtime["command"]),
             "port": runtime["port"],
             "weightsPath": runtime.get("weightsPath") or "/weights/checkpoint",

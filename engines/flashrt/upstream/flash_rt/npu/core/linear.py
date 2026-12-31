@@ -13,6 +13,46 @@ import torch.nn.functional as F
 _ACL_FORMAT_FRACTAL_NZ = 29
 
 
+def _fractal_nz_supported() -> bool:
+    """310P TransData has no bfloat16 kernel, so NZ cast cannot run there.
+
+    ND BF16 matmul still works on 310P. NZ remains a setup optimization on
+    chips whose TransData library accepts bfloat16.
+    """
+    import os
+
+    soc = os.environ.get("ASCEND_SOC_VERSION", "")
+    if "310P" in soc:
+        return False
+    try:
+        name = str(torch.npu.get_device_name(0))
+    except Exception:
+        return True
+    return "310P" not in name
+
+
+def cann_attention_inputs(q, k, v):
+    """310P fused-attention binaries are FP16. Cast BF16 serving tensors for the op.
+
+    Returns the tensors to pass to CANN and the dtype the caller should restore.
+    ``restore`` is None when the inputs can be used unchanged.
+    """
+    if _fractal_nz_supported() or q.dtype != torch.bfloat16:
+        return q, k, v, None
+    return q.to(torch.float16), k.to(torch.float16), v.to(torch.float16), q.dtype
+
+
+def cann_geglu(gu):
+    """310P GeGlu accepts FP16 and FP32. Cast BF16 activations for the op."""
+    import torch_npu
+
+    if _fractal_nz_supported() or gu.dtype != torch.bfloat16:
+        return torch_npu.npu_geglu(gu, dim=-1, approximate=1, activate_left=True)[0]
+    hidden = torch_npu.npu_geglu(
+        gu.to(torch.float16), dim=-1, approximate=1, activate_left=True)[0]
+    return hidden.to(gu.dtype)
+
+
 @dataclass
 class CalibrationWeight:
     tensor: torch.Tensor
@@ -136,10 +176,10 @@ class NzBf16Weight:
             raise ValueError("NZ binding expects a BF16 serving weight")
         if pad_in or pad_out:
             weight = F.pad(weight, (0, pad_in, 0, pad_out))
-        return cls(
-            torch_npu.npu_format_cast(weight.t().contiguous(), _ACL_FORMAT_FRACTAL_NZ),
-            weight.shape[0],
-        )
+        transposed = weight.t().contiguous()
+        if _fractal_nz_supported():
+            transposed = torch_npu.npu_format_cast(transposed, _ACL_FORMAT_FRACTAL_NZ)
+        return cls(transposed, weight.shape[0])
 
     def __call__(self, x, bias=None):
         flat = x.reshape(-1, x.shape[-1])

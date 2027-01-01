@@ -12,6 +12,7 @@ const NOTE: Record<string, string> = {
   "local/genpose2-engine:latest": "GenPose2 位姿服务。构建时编译推理依赖，三个 pth 权重不进镜像。",
   "local/vllm-engine:latest": "Qwen 推理服务，OpenAI 兼容接口。权重是模型目录，不进镜像。",
   "local/flashrt-engine:latest": "π0.5 策略服务，WebSocket 长连接。构建时按本机芯片编译内核，权重不进镜像。",
+  "local/pi05-ascend-310p-engine:latest": "π0.5 在昇腾 310P 上的策略服务，OpenPI WebSocket。首次加载会编译图，权重不进镜像。",
   "local/base-cuda128-torch:latest": "只有 CUDA、Python 和 PyTorch。英伟达机器上，自定义运行时默认从这张镜像开始。",
 };
 
@@ -417,6 +418,7 @@ function runtimeTitle(runtime: RuntimeInfo, models: ModelDef[]): string {
     return "基础镜像";
   }
   const names = modelNames(runtime, models);
+  if (runtime.image === "local/pi05-ascend-310p-engine:latest") return "Π0.5-torch-ascend";
   if (runtime.image.includes("ascend")) return `${names} 昇腾`;
   if (runtime.image.includes("flashrt")) return `${names} FlashRT`;
   if (runtime.image.includes("vllm")) return `${names} vLLM`;

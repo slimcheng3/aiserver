@@ -20,6 +20,15 @@ class _CapturedRunner:
                  euler_kernel=None, cache_only=False, defer_residual=False,
                  paged_attention=False, image_patches=None, decoder_int8=None):
         self.num_steps = num_steps
+        import os
+        # 310P has no BF16 ISA. The native RoPE/Ada/Euler kernels read BF16
+        # storage as FP16 and produce NaN/Inf, so this chip uses the torch
+        # fallbacks (npu_rotary_mul, elementwise AdaRMS, FP32 Euler).
+        if "310P" in os.environ.get("ASCEND_SOC_VERSION", ""):
+            decoder_rope = None
+            encoder_rope = None
+            ada_kernel = None
+            euler_kernel = None
         self.decoder_rope = decoder_rope
         self.encoder_rope = encoder_rope
         self.euler_kernel = euler_kernel

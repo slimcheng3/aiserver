@@ -1,0 +1,81 @@
+torch_models includes modified source derived from these Apache-2.0 projects:
+
+- LeRobot v0.6.0 SmolVLA policy implementation, Copyright 2025 HuggingFace
+  Inc. team. The Ascend310P adapter retains the upstream inference algorithm
+  and uses CPU FP64 for the sinusoidal timestep embedding.
+  Source: https://github.com/huggingface/lerobot/tree/v0.6.0/src/lerobot/policies/smolvla
+- Transformers v5.3.0 SmolVLM vision positional embedding, Copyright 2025
+  The HuggingFace Inc. team. The Ascend310P adapter constructs only the
+  positional indices and attention mask on CPU; learned layers stay on NPU.
+  Source: https://github.com/huggingface/transformers/tree/v5.3.0/src/transformers/models/smolvlm
+- LeRobot v0.5.1 PI0.5 policy implementation, Copyright 2025 Physical
+  Intelligence and The Hugging Face Inc. team.
+  Source: https://github.com/huggingface/lerobot/tree/v0.5.1
+- OpenPI PI0.5 implementation, Copyright 2025 Physical Intelligence.
+  Source: https://github.com/Physical-Intelligence/openpi
+- Transformers v5.3.0 SigLIP implementation, Copyright 2024 Google AI and
+  The Hugging Face Team.
+  Source: https://github.com/huggingface/transformers/tree/v5.3.0
+
+The derived files were modified for Ascend310P graph-safe inference, explicit
+runtime ownership, no-initialization checkpoint loading, and TorchAir caching.
+
+The pi05_openpi compatibility module adapts the LeRobot v0.6.0 PI0.5 sampling
+loop in modeling.py and OpenPI's Pillow image padding, prompt cleanup and
+inverse quantiles in processing.py for explicit CPU/CUDA deployments.
+These adaptations retain the Apache-2.0 license.
+LeRobot source: https://github.com/huggingface/lerobot/tree/v0.6.0
+
+PI05 fast-plus uses an adaptation of FastVLA feature scoring and spatially
+ordered selection with independent camera quotas. The single-KV contraction
+based on x-transformers preserves the PI05 additive mask and FP32 softmax.
+
+FastVLA
+https://github.com/jiuyixu25/FastVLA/blob/31644f9c8fd2b51e8dfde89f8baf04fe8dc44e6d/fastvla/core.py
+
+MIT License
+
+Copyright (c) 2025 Moo Jin Kim, Chelsea Finn, Percy Liang.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+x-transformers
+https://github.com/lucidrains/x-transformers/blob/60f7ac2f97859b1ffd8d1c9eac91741214b2bbc5/x_transformers/attend.py
+
+MIT License
+
+Copyright (c) 2020 Phil Wang
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

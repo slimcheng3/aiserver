@@ -4,6 +4,7 @@ The calibration observer is only used by the eager setup pass. Frozen
 bindings contain real INT8 operands and constant device scales; graph replay
 never measures an activation or changes a quantization parameter.
 """
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import torch
@@ -51,6 +52,79 @@ def cann_geglu(gu):
     hidden = torch_npu.npu_geglu(
         gu.to(torch.float16), dim=-1, approximate=1, activate_left=True)[0]
     return hidden.to(gu.dtype)
+
+
+def _soc_310p() -> bool:
+    return not _fractal_nz_supported()
+
+
+@contextmanager
+def cann_binary_kernels():
+    """Select 310P fused-norm binaries. JIT compile stays on for BF16 GEMMs."""
+    if not _soc_310p():
+        yield
+        return
+    torch.npu.set_compile_mode(jit_compile=False)
+    try:
+        yield
+    finally:
+        torch.npu.set_compile_mode(jit_compile=True)
+
+
+def cann_add_layer_norm(x, zeros, gamma, beta, eps):
+    """LayerNorm after an optional residual add.
+
+    310P AddLayerNorm binaries launch, but the FP16/FP32 kernels return the
+    unnormalized residual (ones stay near 1000 instead of 0). BF16
+    ``F.layer_norm`` is unsupported on this chip, so 310P computes the norm
+    in FP32 and restores the serving dtype.
+    """
+    import torch_npu
+
+    if not _soc_310p():
+        return torch_npu.npu_add_layer_norm(x, zeros, gamma, beta, eps)
+    # Capture on 310P needs jit_compile=False so LayerNorm/Cast stay on aclnn.
+    with cann_binary_kernels():
+        summed = x.to(torch.float32) + zeros.to(torch.float32)
+        y = F.layer_norm(
+            summed, (summed.shape[-1],),
+            gamma.to(torch.float32), beta.to(torch.float32), eps)
+    return y.to(x.dtype), None, None, summed
+
+
+def _rms_norm_fp32(x, gamma, eps):
+    x32 = x.to(torch.float32)
+    scale = torch.rsqrt(x32.pow(2).mean(dim=-1, keepdim=True) + eps)
+    return x32 * scale * gamma.to(torch.float32)
+
+
+def cann_rms_norm(x, gamma, eps):
+    """RMSNorm. 310P fused RmsNorm can match eager tensors, then fault in-frame.
+
+    Isolated 310P launches of the FP32 binary were numerically correct, but the
+    encoder frame raised AICore 507015 on ``RmsNorm_2_high_performance``. 310P
+    therefore uses the FP32 elementwise RMS already used by the diagnostic
+    pipeline.
+    """
+    import torch_npu
+
+    if not _soc_310p():
+        return torch_npu.npu_rms_norm(x, gamma, eps)
+    with cann_binary_kernels():
+        y = _rms_norm_fp32(x, gamma, eps)
+    return y.to(x.dtype), None
+
+
+def cann_add_rms_norm(x, residual, gamma, eps):
+    """Residual add plus RMSNorm. 310P uses the same FP32 elementwise path."""
+    import torch_npu
+
+    if not _soc_310p():
+        return torch_npu.npu_add_rms_norm(x, residual, gamma, eps)
+    with cann_binary_kernels():
+        summed = x.to(torch.float32) + residual.to(torch.float32)
+        y = _rms_norm_fp32(summed, gamma, eps)
+    return y.to(x.dtype), None, summed.to(x.dtype)
 
 
 @dataclass

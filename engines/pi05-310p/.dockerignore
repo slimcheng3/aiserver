@@ -1,0 +1,11 @@
+*
+!Dockerfile.npu
+!serve.py
+!entrypoint-npu.sh
+!constraints.txt
+!tokenizer
+!tokenizer/**
+!lerobot
+!lerobot/**
+!upstream
+!upstream/**

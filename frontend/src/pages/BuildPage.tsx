@@ -115,6 +115,9 @@ export function BuildPage({ modelId, image }: { modelId: string | null; image: s
       {target === "local/flashrt-engine:latest" && (
         <p className="hint">推理代码已经在 engines/flashrt/upstream。构建按本机架构编译内核（可用 AISERVER_FLASHRT_GPU_ARCH 覆盖），不克隆仓库，权重也不进镜像。</p>
       )}
+      {target === "local/pi05-ascend-310p-engine:latest" && (
+        <p className="hint">推理代码已经在 engines/pi05-310p/upstream。构建安装 LeRobot 和昇腾 PyTorch，不克隆仓库，权重也不进镜像。</p>
+      )}
       {error && <p className="error">{error}</p>}
       <FlowSteps active={built ? 2 : 1} />
       <section className="section">

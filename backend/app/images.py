@@ -1,4 +1,4 @@
-"""内置镜像怎么构建。SAM 3 / GenPose2 / FlashRT 的推理代码在仓库 engines/*/upstream。"""
+"""内置镜像怎么构建。SAM 3 / GenPose2 / FlashRT / π0.5 310P 的推理代码在仓库 engines/*/upstream。"""
 
 from __future__ import annotations
 
@@ -103,8 +103,8 @@ def _has_npu() -> bool:
     return completed.returncode == 0
 
 
-# 按芯片 + 宿主机 nnrt 主线选 CANN 底包。本机 nnrt 8.3 时不要用容器 CANN 9.1（OPP E30006）。
-# 8.3 走 quay（国内拉 docker.io 常超时）；9.1 仍用 ascendai（本机已有镜像）。
+# 按芯片 + 宿主机运行时主线选 CANN 底包。宿主机仍是 8.3 时不要用容器 CANN 9.1（OPP E30006）。
+# CANN 8.5 起独立 nnrt 收编进 Toolkit。8.3 走 quay（国内拉 docker.io 常超时）；9.1 仍用 ascendai。
 NPU_CANN_IMAGES = {
     "310p": {
         "8.3": "quay.io/ascend/cann:8.3.rc2-310p-ubuntu22.04-py3.11",
@@ -236,13 +236,18 @@ def ascend_chip() -> str:
 
 @lru_cache(maxsize=1)
 def host_nnrt_series() -> str:
-    """宿主机 nnrt 主线：8.3 / 9.1（默认）。可用 AISERVER_FLASHRT_NNRT_SERIES 覆盖。"""
+    """宿主机运行时主线：8.3 / 9.1（默认）。可用 AISERVER_FLASHRT_NNRT_SERIES 覆盖。
+
+    CANN 8.5 起独立 nnrt 收编进 Toolkit，因此 nnrt 缺失时改读 Toolkit runtime。
+    """
     forced = os.environ.get("AISERVER_FLASHRT_NNRT_SERIES", "").strip()
     if forced in NPU_TORCH_STACK:
         return forced
     for path in (
         Path("/usr/local/Ascend/nnrt/latest/runtime/version.info"),
         Path("/usr/local/Ascend/nnrt/8.3.RC1/runtime/version.info"),
+        Path("/usr/local/Ascend/cann/share/info/runtime/version.info"),
+        Path("/usr/local/Ascend/ascend-toolkit/latest/share/info/runtime/version.info"),
     ):
         if not path.is_file():
             continue
@@ -332,6 +337,23 @@ def recipes() -> dict[str, ImageRecipe]:
             {},
             dockerfile=flashrt_file,
             arguments=flashrt_args,
+        ),
+        recipe(
+            "local/pi05-ascend-310p-engine:latest",
+            "pi05-310p",
+            {},
+            {
+                "upstream": root / "engines" / "pi05-310p" / "upstream" / "torch_models",
+                "tokenizer": root / "engines" / "pi05-310p" / "tokenizer",
+                "lerobot": root / "engines" / "pi05-310p" / "lerobot" / "src",
+            },
+            dockerfile="Dockerfile.npu",
+            arguments={
+                "BASE_IMAGE": npu_base_image(),
+                "TORCH_VERSION": "2.8.0",
+                "TORCH_NPU_VERSION": "2.8.0",
+                "TORCHVISION_VERSION": "0.23.0",
+            },
         ),
     ]
     return {item.image: item for item in items}

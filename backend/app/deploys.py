@@ -191,7 +191,7 @@ def _container_weights(engine: dict) -> str:
     return path
 
 
-def _mounts(weights: list[dict], weights_path: str) -> tuple[list[tuple[str, str]], str, str | None]:
+def _mounts(weights: list[dict], weights_path: str) -> tuple[list[tuple], str, str | None]:
     primary = next((item for item in weights if item.get("role") != "cad"), weights[0])
     host = _host_path(primary)
     pipeline = pipeline_beside(host)
@@ -383,7 +383,7 @@ def _accelerator_args(count: int) -> list[str]:
 
 def _run_args(
     record: dict,
-    mounts: list[tuple[str, str]],
+    mounts: list[tuple],
     container_weights: str,
     start_cmd: list[str] | None = None,
 ) -> list[str]:
@@ -404,8 +404,10 @@ def _run_args(
     args.extend(_accelerator_args(int(record.get("accelerators") or record.get("gpu") or 0)))
     if "vllm" in str(record.get("image") or ""):
         args.extend(["--ipc", "host"])
-    for host, container in mounts:
-        args.extend(["-v", f"{host}:{container}:ro"])
+    for item in mounts:
+        host, container = item[0], item[1]
+        mode = item[2] if len(item) > 2 else "ro"
+        args.extend(["-v", f"{host}:{container}:{mode}"])
     args.append(record["image"])
     if start_cmd:
         args.extend(start_cmd)
@@ -466,6 +468,12 @@ def deploy(package_id: str, host_port: int | None = None) -> dict:
     if machine_hardware() == "ascend" and "flashrt" in str(engine.get("image") or ""):
         mounts.extend(_flashrt_npu_loader_mounts())
         mounts.extend(_flashrt_npu_model_mounts())
+    if "pi05-ascend-310p" in str(engine.get("image") or ""):
+        cache = data_root() / "pi05-310p-cache"
+        cache.mkdir(parents=True, exist_ok=True)
+        mounts.append((_docker_path(cache), "/var/cache/pi05-torchair", "rw"))
+        record["env"]["TASK_QUEUE_ENABLE"] = "0"
+        record["logs"].append("310P 图缓存写到 data/pi05-310p-cache，首次加载会编译 TorchAir 图")
     args = _run_args(record, mounts, container_weights, list(engine.get("command") or []))
     record["command"] = ["docker", *args]
     docker_cli.run(["rm", "-f", record["container"]])

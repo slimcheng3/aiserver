@@ -13,7 +13,10 @@ import os
 
 import torch
 import torch.nn.functional as F
-from flash_rt.npu.core.linear import NzBf16Weight, cann_attention_inputs, cann_geglu, linear
+from flash_rt.npu.core.linear import (
+    NzBf16Weight, cann_attention_inputs, cann_geglu, linear,
+    cann_add_layer_norm, cann_add_rms_norm, cann_rms_norm,
+)
 
 from flash_rt.npu.models.pi05.pipeline import (
     DEC_L, DEC_D, DEC_HD, DEC_NH, DEC_NKV, _DP, _TOP_EXP_NORM,
@@ -298,7 +301,7 @@ def encoder_pass_opt(prefix_emb: torch.Tensor, wf: dict, cos_t, sin_t, rope_kern
         if f"{p}.qkv.norm" in wf:
             (q, k, v), x = wf[f"{p}.qkv.norm"](x, pending, wf[f"{p}.gamma_a"])
         else:
-            xn = torch_npu.npu_rms_norm(x, wf[f"{p}.gamma_a"], EPS)[0]
+            xn = cann_rms_norm(x, wf[f"{p}.gamma_a"], EPS)[0]
             if f"{p}.qkv.group" in wf:
                 q, k, v = wf[f"{p}.qkv.group"](xn)
             else:
@@ -326,7 +329,7 @@ def encoder_pass_opt(prefix_emb: torch.Tensor, wf: dict, cos_t, sin_t, rope_kern
             if f"{p}.gu.norm" in wf:
                 (g, u), x = wf[f"{p}.gu.norm"](x, o, wf[f"{p}.gamma_f"])
             else:
-                xn_ff, _, x = torch_npu.npu_add_rms_norm(x, o, wf[f"{p}.gamma_f"], EPS)
+                xn_ff, _, x = cann_add_rms_norm(x, o, wf[f"{p}.gamma_f"], EPS)
                 x = x.to(torch.bfloat16)
                 if f"{p}.gu.group" in wf:
                     g, u = wf[f"{p}.gu.group"](xn_ff)
@@ -366,7 +369,7 @@ def _ada_opt(x: torch.Tensor, style: tuple) -> tuple:
     import torch_npu
     gamma_b, shift_f, gate_b = style
     xb = x.to(torch.bfloat16)
-    xn = torch_npu.npu_rms_norm(xb, gamma_b, EPS)[0]
+    xn = cann_rms_norm(xb, gamma_b, EPS)[0]
     y = (xn.to(torch.float32) + shift_f).to(xb.dtype)
     return y, gate_b
 
@@ -566,7 +569,9 @@ def vision_tower_opt(images: torch.Tensor, w: dict, zeros: torch.Tensor, patch_t
     be captured, so each LayerNorm runs as ``npu_add_layer_norm(x, zeros,
     gamma, beta, eps)[0]`` — same plain-LN result (fp32 gamma/beta, measured
     cos 1.0) but one capturable aclnn node instead of the ~7-op manual fp32
-    chain. ``zeros`` is a persistent (S, VIS_D) bf16 zero tensor."""
+    chain. ``zeros`` is a persistent (S, VIS_D) zero tensor. On 310P the
+    fused AddLayerNorm binary is numerically wrong, so the wrapper uses
+    FP32 ``F.layer_norm`` instead."""
     import torch_npu
     nv = images.shape[0]
     vp = _VP
@@ -584,13 +589,10 @@ def vision_tower_opt(images: torch.Tensor, w: dict, zeros: torch.Tensor, patch_t
     x = x + w[f"{vp}.embeddings.position_embedding.weight"].unsqueeze(0)
 
     def ln(xn, lw, lb):
-        # npu_add_layer_norm: bf16 x1/x2 with matching-dtype gamma/beta
-        # (probe: fp32 gamma is also accepted with bf16 x; matching bf16 is
-        # the safe combo across the model's stored dtypes).
-        x2 = xn.to(torch.bfloat16).reshape(-1, xn.shape[-1])
+        # 310P fused AddLayerNorm is numerically wrong; the wrapper uses FP32 LN.
+        x2 = xn.reshape(-1, xn.shape[-1])
         z2 = zeros.expand(x2.shape[0], xn.shape[-1])
-        y = torch_npu.npu_add_layer_norm(
-            x2, z2, lw.to(torch.bfloat16), lb.to(torch.bfloat16), EPS)[0]
+        y = cann_add_layer_norm(x2, z2, lw, lb, EPS)[0]
         return y.to(xn.dtype).reshape(xn.shape)
 
     for i in range(VIS_L):

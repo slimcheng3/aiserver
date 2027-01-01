@@ -1,0 +1,67 @@
+# syntax=docker/dockerfile:1
+# π0.5 昇腾 310P 运行时。引擎来自 IB_Robot torch_models.pi05_ascend_310p。
+# 底包按宿主机 nnrt 选 CANN；本栈固定 torch/torch_npu 2.8.0 与 Transformers 5.3.0。
+# 权重不进镜像。AISERVER_FLASHRT_NPU_BASE 可覆盖底包。
+
+ARG BASE_IMAGE=quay.io/ascend/cann:8.3.rc2-310p-ubuntu22.04-py3.11
+FROM ${BASE_IMAGE}
+
+ARG ASCEND_TOOLKIT_HOME=/usr/local/Ascend/ascend-toolkit/latest
+ARG TORCH_VERSION=2.8.0
+ARG TORCH_NPU_VERSION=2.8.0
+ARG TORCHVISION_VERSION=0.23.0
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    WEIGHTS_PATH=/weights/checkpoint \
+    PORT=8000 \
+    ASCEND_TOOLKIT_HOME=${ASCEND_TOOLKIT_HOME} \
+    ASCEND_HOME_PATH=${ASCEND_TOOLKIT_HOME} \
+    PYTHONPATH=/opt/engine/upstream \
+    TASK_QUEUE_ENABLE=0 \
+    PI05_310P_MODE=fidelity \
+    TOKENIZER_PATH=/opt/engine/tokenizer \
+    IBROBOT_PI05_TORCHAIR_CACHE_HOME=/var/cache/pi05-torchair \
+    HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1 \
+    PIP_CONSTRAINT=/opt/engine/constraints.txt
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends gcc libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY constraints.txt /opt/engine/constraints.txt
+RUN python3 -m pip install --no-cache-dir \
+        "torch==${TORCH_VERSION}" \
+        --index-url https://download.pytorch.org/whl/cpu \
+    && python3 -m pip install --no-cache-dir \
+        "torch-npu==${TORCH_NPU_VERSION}" \
+        "torchvision==${TORCHVISION_VERSION}" \
+        "transformers==5.3.0" \
+        "tokenizers==0.22.2" \
+        "safetensors==0.8.0" \
+        "numpy>=2.0.0,<2.3.0" \
+        "pillow==10.3.0" \
+        "opencv-python-headless==4.11.0.86" \
+        "msgpack>=1.0.5" \
+        "websockets>=12" \
+        "packaging>=24.2,<26.0" \
+        "einops"
+
+# PyPI 上的 lerobot 0.6.0 要求 Python>=3.12。CANN 8.3 底包是 3.11，
+# 所以安装 IB_Robot 自带的 LeRobot 0.6.0，它支持 3.10/3.11。
+COPY lerobot /opt/lerobot
+RUN python3 -m pip install --no-cache-dir /opt/lerobot
+
+COPY upstream /opt/engine/upstream
+COPY tokenizer /opt/engine/tokenizer
+RUN PYTHONPATH=/opt/engine/upstream python3 -m torch_models.pi05_ascend_310p.build_rgb8 \
+    && mkdir -p /var/cache/pi05-torchair
+
+WORKDIR /opt/engine
+COPY serve.py /opt/engine/serve.py
+COPY entrypoint-npu.sh /opt/engine/entrypoint-npu.sh
+RUN chmod +x /opt/engine/entrypoint-npu.sh
+
+EXPOSE 8000
+ENTRYPOINT ["/opt/engine/entrypoint-npu.sh"]
+CMD ["python3", "serve.py"]

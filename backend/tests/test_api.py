@@ -65,6 +65,10 @@ def test_catalog_has_four_models(tmp_path: Path, monkeypatch) -> None:
     assert models["sam3"]["engine"]["hardware"] == "nvidia"
     assert models["sam3"]["engines"][0]["image"] == "local/sam3-ascend-engine:latest"
     assert models["sam3"]["engines"][0]["hardware"] == "ascend"
+    assert models["pi05"]["engines"][0]["image"] == "local/pi05-ascend-310p-engine:latest"
+    assert models["pi05"]["engines"][0]["hardware"] == "ascend"
+    assert models["pi05"]["engines"][0]["hardwareModels"] == ["310P"]
+    assert models["pi05"]["engines"][0]["protocol"] == "websocket"
     assert models["sam3"]["engine"]["weightQuants"] == ["fp16", "bf16", "int8"]
     assert "awq" in models["qwen"]["engine"]["weightQuants"]
     assert models["genpose2"]["artifacts"][1]["quantized"] is False
@@ -1491,6 +1495,8 @@ def test_runtime_hardware_follows_the_accelerator(tmp_path: Path, monkeypatch) -
     assert listed["local/sam3-engine:latest"]["hardware"] == "nvidia"
     assert listed["local/sam3-ascend-engine:latest"]["hardware"] == "ascend"
     assert listed["local/sam3-ascend-engine:latest"]["hardwareModels"] == ["310P", "910B"]
+    assert listed["local/pi05-ascend-310p-engine:latest"]["hardware"] == "ascend"
+    assert listed["local/pi05-ascend-310p-engine:latest"]["hardwareModels"] == ["310P"]
     assert listed["local/vllm-engine:latest"]["hardware"] == "nvidia"
     assert listed["local/base-cuda128-torch:latest"]["hardware"] == "nvidia"
     assert listed["local/flashrt-engine:latest"]["hardware"] == "nvidia"
@@ -1506,6 +1512,8 @@ def test_runtime_hardware_follows_the_accelerator(tmp_path: Path, monkeypatch) -
     assert listed["local/flashrt-engine:latest"]["catalogHardwareModels"] == ["4090", "5090", "Orin", "910B"]
     assert listed["local/sam3-engine:latest"]["hardware"] == "nvidia"
     assert listed["local/sam3-ascend-engine:latest"]["hardware"] == "ascend"
+    assert listed["local/pi05-ascend-310p-engine:latest"]["hardware"] == "ascend"
+    assert listed["local/pi05-ascend-310p-engine:latest"]["hardwareModels"] == ["310P"]
     assert listed["local/base-cuda128-torch:latest"]["hardware"] == "nvidia"
 
 
